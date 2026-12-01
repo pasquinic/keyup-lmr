@@ -23,9 +23,14 @@ if [ "$(id -u)" = 0 ]; then
     mkdir -p "$PGDATA" "$CTL"
     chown -R postgres:postgres "$(dirname "$PGDATA")" 2>/dev/null || chown -R postgres "$PGDATA"
     chmod 700 "$PGDATA"
-    if command -v su-exec >/dev/null 2>&1; then exec su-exec postgres "$0" "$@"; fi
-    exec runuser -u postgres -- "$0" "$@"
+    # the postgres user may not be able to read this file where it is (e.g. under a home folder)
+    self=$(mktemp /tmp/keyup-pg.XXXXXX)
+    cp "$0" "$self" && chmod 755 "$self"
+    if command -v su-exec >/dev/null 2>&1; then exec su-exec postgres sh "$self" "$@"; fi
+    exec runuser -u postgres -- sh "$self" "$@"
 fi
+
+case "$0" in /tmp/keyup-pg.*) rm -f "$0" ;; esac   # the copy made above has been read by now
 
 log() { echo "keyup-pg: $*" >&2; }
 get() { sed -n "s/^$1=//p" "$CTL/role.env" 2>/dev/null | tail -n 1; }

@@ -160,6 +160,7 @@ def main():
            "CLUSTER_ENABLED": "true", "CLUSTER_FAILOVER_AFTER_S": "6", "CLUSTER_SIM_LATENCY_MS": "150"}
     nodes = {i: Node(i, tmp, env) for i in range(1, N + 1)}
     edges = []
+    ok = False
     try:
         # ---------------------------------------------------------------- cluster formation
         nodes[1].start()
@@ -288,7 +289,15 @@ def main():
         wait(lambda: not cstat(new_primary)["fenced"], 90, "unfenced with majority")
         print("ok  primary without a majority went read-only, and writable again when the majority returned")
         print("\nALL CLUSTER LAB TESTS PASSED")
+        ok = True
     finally:
+        if not ok:      # show what the servers said (CI keeps no files)
+            for name in sorted(os.listdir(tmp)):
+                if name.endswith(".log"):
+                    with open(os.path.join(tmp, name), errors="replace") as f:
+                        lines = [ln for ln in f if "waiting for the local database" not in ln]
+                    print(f"----- {name} (last 25 lines)")
+                    print("".join(lines[-25:]))
         for p in edges:
             p.terminate()
         for n in nodes.values():
