@@ -16,6 +16,7 @@ public sealed class MainWindow : Window
     private readonly Mixer mixer = new();
     private ConsoleClient? client;
     private readonly AudioEngine audio;
+    private int preferServer;                        // cluster: server a redirect named
     private double micPeak;                          // since the last meter update (mic thread -> UI)
     private readonly object micGate = new();
     private MicrophoneInput? mic;
@@ -249,13 +250,30 @@ public sealed class MainWindow : Window
         {
             SetLink("connecting…", Theme.Warn);
             bool tunnelUp = settings.Transport != TransportPreference.Https && await EnsureTunnelAsync();
-            foreach (var (url, transport) in ConnectionPlan.Order(settings, tunnelUp))
+            var prefer = preferServer;
+            preferServer = 0;
+            bool redirected = prefer > 0;
+            var order = ConnectionPlan.Order(settings, tunnelUp, prefer);
+            for (int i = 0; i < order.Count; i++)
             {
+                var (url, transport) = order[i];
                 var c = new ConsoleClient();
                 try
                 {
                     var refused = await c.ConnectAsync(url, settings.Token, transport, Environment.MachineName,
-                                                       TimeSpan.FromSeconds(transport == "wireguard" ? 5 : 10));
+                                                       TimeSpan.FromSeconds(transport == "wireguard" ? 5 : 10),
+                                                       redirected: redirected);
+                    if (refused == "redirect" && !redirected)
+                    {
+                        // the cluster sends this console to a less loaded server: try that one first
+                        await c.DisposeAsync();
+                        Log($"Server sent this console to server {c.RedirectTo}");
+                        order = ConnectionPlan.Order(settings, tunnelUp, c.RedirectTo);
+                        redirected = true;
+                        i = -1;
+                        continue;
+                    }
+                    if (refused == "redirect") { await c.DisposeAsync(); continue; }
                     if (refused != null)
                     {
                         await c.DisposeAsync();
@@ -331,10 +349,30 @@ public sealed class MainWindow : Window
             Log(ok ? $"Radio {unit} {(on ? "inhibited" : "uninhibited")}" : $"Inhibit {unit} failed: {reason}"));
         c.AuthFailed += reason => Dispatcher.Invoke(() => { SetLink($"refused: {reason}", Theme.Tx); Log($"Logged out by the server: {reason}"); });
         c.Disconnected += reason => Dispatcher.Invoke(() => OnDisconnected(c, reason));
+        c.Redirected += index => Dispatcher.Invoke(() =>
+        {
+            preferServer = index;           // the cluster moves this console (load balancing / draining)
+            Log($"Moved to server {index} by the cluster");
+        });
+        LearnServers(c.Profile!);
+        c.ProfileChanged += p => Dispatcher.Invoke(() => LearnServers(p));
         ApplyProfile(c.Profile!);
         SetLink($"online · {transportLabel}", Theme.Rx);
         Log($"Connected over {transportLabel}");
         await SendMonitorAsync();
+    }
+
+    /// <summary>Clustered KeyUp: remember every server, and give the tunnel a peer for each.</summary>
+    private void LearnServers(Profile p)
+    {
+        if (p.Servers.Count == 0) return;
+        bool tunnelChanged = settings.LearnServers(p.Servers);
+        settings.Save();
+        if (tunnelChanged && TunnelService.IsInstalled() && settings.Transport != TransportPreference.Https)
+        {
+            ConnectionPlan.RequestTunnel(settings, true);
+            Log($"Tunnel now reaches {settings.Tunnel.Peers.Count} servers");
+        }
     }
 
     private void OnDisconnected(ConsoleClient c, string reason)

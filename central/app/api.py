@@ -33,7 +33,11 @@ _enroll_lock = threading.Lock()  # serialises tunnel IP allocation
 admin = [Depends(current_user)]
 
 
-async def changed():
+async def changed(from_peer: bool = False):
+    """Configuration changed: refresh everything that caches it. In a cluster, tell the other servers
+    too (they re-read it once it has replicated)."""
+    if state.cluster is not None and state.cluster.enabled and not from_peer:
+        state.cluster.broadcast({"t": "changed"})
     if state.ctl:
         await state.ctl.push_all_configs()
     if state.poc:
@@ -481,6 +485,8 @@ def call_audio(pk: int, db: Session = Depends(get_db)):
     from .services.recorder import Recorder
     rec = _get_or_404(db, CallRecord, pk)
     path = Recorder.path_of(rec)
+    if not path and rec.recording and state.cluster is not None and state.cluster.enabled:
+        path = _fetch_from_owner(rec)      # recorded on another server, not copied here (yet)
     if not path:
         raise HTTPException(404, rec.recording_note or "no recording for this call")
     if path.endswith(".ul"):
@@ -489,6 +495,94 @@ def call_audio(pk: int, db: Session = Depends(get_db)):
     with open(path, "rb") as f:
         return Response(f.read(), media_type="application/octet-stream",
                         headers={"Content-Disposition": f'attachment; filename="{os.path.basename(path)}"'})
+
+
+def _fetch_from_owner(rec: CallRecord) -> str | None:
+    import httpx
+    from .services.cluster import sign
+    from .services.recorder import Recorder
+    c = state.cluster
+    for idx in [rec.node_index] + [i for i in c.peers if i != rec.node_index]:
+        p = c.peers.get(idx)
+        if p is None or not p.up:
+            continue
+        ts = str(int(time.time()))
+        try:
+            r = httpx.get(f"{p.base_url}/cluster/recording", params={"path": rec.recording}, timeout=20,
+                          headers={"X-KeyUp-Node": str(c.index), "X-KeyUp-Ts": ts,
+                                   "X-KeyUp-Mac": sign(c.secret, "get", c.index, ts, rec.recording)})
+        except httpx.HTTPError:
+            continue
+        if r.status_code == 200 and Recorder.store_copy(rec.recording, r.content):
+            return Recorder.path_of(rec)
+    return None
+
+
+# ============================================================== cluster
+@router.get("/cluster/status", dependencies=admin)
+def cluster_status():
+    st = state.cluster.status() if state.cluster is not None else {"enabled": False}
+    from .db import writer
+    st["db_writer"] = {**writer.stats, "backlog": writer.backlog}
+    return st
+
+
+@router.post("/cluster/join-token", dependencies=admin)
+def cluster_join_token(body: dict):
+    if state.cluster is None or not state.cluster.enabled:
+        raise HTTPException(409, "clustering is not enabled (set CLUSTER_ENABLED=true and restart)")
+    role = "witness" if body.get("role") == "witness" else "full"
+    tok = state.cluster.new_join_token(role, float(body.get("hours") or 24), str(body.get("note") or "")[:128])
+    url = settings.node_public_url or settings.public_url
+    return {"token": tok, "role": role, "join_url": url,
+            "env": f"CLUSTER_ENABLED=true\nCLUSTER_ROLE={role}\nCLUSTER_JOIN_URL={url}\nCLUSTER_JOIN_TOKEN={tok}"}
+
+
+@router.post("/cluster/join")
+def cluster_join(body: dict):
+    """Public: a new server joins with a one-time token (it has no other credentials yet)."""
+    if state.cluster is None:
+        raise HTTPException(409, "clustering is not enabled")
+    try:
+        return state.cluster.accept_join(body)
+    except ValueError as e:
+        time.sleep(0.5)
+        raise HTTPException(403, str(e))
+
+
+@router.post("/cluster/nodes/{index}/drain", dependencies=admin)
+def cluster_drain(index: int, body: dict):
+    """Draining: the server hands its edges, phones and consoles to the others and takes no new ones."""
+    c = state.cluster
+    if c is None or not c.enabled:
+        raise HTTPException(409, "clustering is not enabled")
+    on = bool(body.get("on", True))
+    if index == c.index:
+        c.set_draining(on)
+        if on:
+            c.loop.call_soon_threadsafe(state.ctl.drain_clients_soon)
+    elif not c.send(index, {"t": "drain", "on": on}):
+        raise HTTPException(409, "that server is not reachable")
+    return {"ok": True}
+
+
+@router.delete("/cluster/nodes/{index}", dependencies=admin)
+def cluster_remove(index: int, db: Session = Depends(get_db)):
+    """Remove a server for good (it must be switched off or drained first)."""
+    from .models import ClusterNode
+    c = state.cluster
+    if c is None or not c.enabled:
+        raise HTTPException(409, "clustering is not enabled")
+    if index == c.index or index == c.primary:
+        raise HTTPException(409, "cannot remove this server or the primary database server")
+    row = db.get(ClusterNode, index)
+    if not row:
+        raise HTTPException(404, "no such server")
+    row.enabled = False
+    db.commit()
+    c.broadcast({"t": "nodes"})
+    c.refresh_nodes()
+    return {"ok": True}
 
 
 @router.post("/calls/{pk}/ship", dependencies=admin)

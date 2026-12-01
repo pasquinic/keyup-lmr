@@ -34,7 +34,7 @@ import time
 from lmrcommon.modes import Codec
 from lmrcommon.protocol import FrameType, Msg, VoiceFrame
 
-from ..db import session_scope
+from ..db import fresh_scope, writer
 from ..models import PocDevice, Subscriber, now
 from .call_controller import Endpoint, get_system_settings
 from .events import bus
@@ -165,7 +165,7 @@ class PocGateway:
     # ------------------------------------------------------------------ rules
     def _load(self, device_id: int) -> tuple[dict | None, dict | None, dict, str]:
         """(device, unit, view, deny_reason) straight from the database."""
-        with session_scope() as db:
+        with fresh_scope() as db:
             dev = db.get(PocDevice, device_id)
             if not dev or dev.revoked:
                 return None, None, {}, "device_revoked"
@@ -179,12 +179,14 @@ class PocGateway:
             return dev.to_dict(), sub.to_dict(), unit_view(db, sub, poc=True), ""
 
     def authenticate(self, token: str) -> tuple[dict | None, dict | None, dict, str]:
-        with session_scope() as db:
+        with fresh_scope() as db:
             dev = db.query(PocDevice).filter(PocDevice.token_hash == token_hash(token or "-")).first()
             if not dev:
                 return None, None, {}, "invalid_token"
-            dev.last_seen = now()
             dev_id = dev.id
+        seen = now()
+        writer.submit(lambda db: db.query(PocDevice).filter(PocDevice.id == dev_id).update({"last_seen": seen}),
+                      "poc last seen")
         return self._load(dev_id)
 
     def _apply_view(self, s: PocSession, view: dict) -> None:
@@ -195,12 +197,17 @@ class PocGateway:
         s.scan = [t for t in s.scan if t in s.talkgroups]
 
     def _profile(self, s: PocSession, kind: str) -> dict:
-        with session_scope() as db:
+        with fresh_scope() as db:
             sysset = get_system_settings(db)
         return {"t": kind, "proto": PROTO, "unit": {"id": s.unit_id, "alias": s.unit.get("alias")},
                 "system": {"name": sysset.get("system_name", "KeyUp"), "max_call_s": int(sysset.get("max_call_s", 120))},
                 "talkgroups": list(s.talkgroups.values()), "zones": s.zones, "selected": s.selected,
-                "scan": s.scan, "scan_on": s.scan_on, "network": self.network_ok(), "server_time": time.time()}
+                "scan": s.scan, "scan_on": s.scan_on, "network": self.network_ok(), "server_time": time.time(),
+                **({"servers": self.server_urls()} if self.ctl.cluster is not None and self.ctl.cluster.enabled else {})}
+
+    def server_urls(self) -> list[str]:
+        """Clustered KeyUp: every server a phone may use, this one first."""
+        return [s["public_url"] for s in self.ctl.cluster.servers_for_clients() if s.get("public_url")]
 
     def network_ok(self) -> bool:
         return True   # the phone talks to central itself; radio sites join through the router
@@ -230,11 +237,19 @@ class PocGateway:
             await ws.close(code=4003)
             log.info("PoC auth refused: %s", reason)
             return
+        c = self.ctl.cluster
+        if c is not None and c.enabled and not first.get("redirected"):
+            target = c.redirect_target("leg")           # cluster load balancing / draining
+            if target is not None and target.get("public_url"):
+                await ws.send_text(json.dumps({"t": "redirect", "url": target["public_url"],
+                                               "servers": self.server_urls()}))
+                await ws.close(code=4010)
+                return
         s = PocSession(self, ws, dev, unit)
         self._apply_view(s, view)
-        with session_scope() as db:
-            d = db.get(PocDevice, dev["id"])
-            d.platform, d.app_version = str(first.get("platform", ""))[:16], str(first.get("app", ""))[:16]
+        plat, ver, did = str(first.get("platform", ""))[:16], str(first.get("app", ""))[:16], dev["id"]
+        writer.submit(lambda db: db.query(PocDevice).filter(PocDevice.id == did).update(
+            {"platform": plat, "app_version": ver}), "poc device info")
         self.sessions[s.key] = s
         await self._resubscribe(s)
         await s.send(self._profile(s, "auth_ok"))
@@ -342,12 +357,15 @@ class PocGateway:
                 await other.send(evt)
 
     def _seen(self, unit: int, tg: int | None) -> None:
-        with session_scope() as db:
+        seen = now()
+
+        def write(db):
             sub = db.get(Subscriber, unit)
             if sub:
-                sub.last_seen, sub.last_site_id = now(), 0
+                sub.last_seen, sub.last_site_id = seen, 0
                 if tg:
                     sub.last_tg_id = tg
+        writer.submit(write, "poc unit seen")
 
     # ------------------------------------------------------------------ housekeeping
     async def refresh(self) -> None:

@@ -43,6 +43,7 @@ class EdgeAgent:
     def __init__(self, cfg: dict, state: State):
         self.cfg = cfg
         self.state = state
+        self.redirect_to = None          # cluster: the server a redirect named
         self.site_id = state.get("site_id", 0)
         self.device_id = state.get("device_id", 0)
         self.cached: dict = state.get("cached_config") or {}
@@ -271,6 +272,12 @@ class EdgeAgent:
     async def handle(self, msg: dict) -> None:
         t = msg.get("type")
         self.last_link_ok = time.time()
+        if t == "redirect":                      # the server is draining: move to the one it names
+            self._learn_servers(msg.get("servers") or [])
+            self.redirect_to = (msg.get("server") or {}).get("index")
+            if self.ws is not None:
+                await self.ws.close()
+            return
         if t == Msg.CONFIG:
             await self.apply_config(msg)
         elif t == Msg.CALL_GRANT:
@@ -557,6 +564,43 @@ class EdgeAgent:
             return self.cfg["control_url"].rstrip("/")
         return (self.state.get("wireguard") or {}).get("control_url", self.cfg["server_url"]).rstrip("/")
 
+    def _candidates(self) -> list[dict]:
+        """Servers to try, in order: the one a redirect named, the last good one, then the rest (a cluster
+        hands its server list to the edge; a single server is just itself)."""
+        servers = list(self.state.get("servers") or [])
+        base = {"index": 0, "control_url": self._control_url(),
+                "voice_host": None if self.cfg.get("control_url") else (self.state.get("wireguard") or {}).get("voice_host"),
+                "voice_port": None}
+        if not servers:
+            return [base]
+        first = self.redirect_to or self.state.get("server_index")
+        servers.sort(key=lambda s: (s.get("index") != first, s.get("load", 0), s.get("index", 0)))
+        if not any(s.get("control_url") == base["control_url"] for s in servers):
+            servers.append(base)
+        return servers
+
+    def _learn_servers(self, servers: list[dict]) -> None:
+        if not servers:
+            return
+        keep = [{k: s.get(k) for k in ("index", "name", "control_url", "voice_host", "voice_port", "load",
+                                       "wg_public_key", "wg_endpoint", "hub_ip")} for s in servers]
+        if keep != self.state.get("servers"):
+            self.state.set(servers=keep)
+            self._task(asyncio.to_thread(self._update_tunnel_peers, keep))
+
+    def _update_tunnel_peers(self, servers: list[dict]) -> None:
+        """Keep a WireGuard peer for every server of the cluster."""
+        w = dict(self.state.get("wireguard") or {})
+        if not w or not self.cfg.get("wireguard", {}).get("enabled"):
+            return
+        peers = [{"public_key": s["wg_public_key"], "endpoint": s["wg_endpoint"], "allowed_ips": f"{s['hub_ip']}/32",
+                  "server_ip": s["hub_ip"]} for s in servers if s.get("wg_public_key") and s.get("wg_endpoint")]
+        if peers and peers != w.get("peers"):
+            w["peers"] = peers
+            self.state.set(wireguard=w)
+            from .enroll import write_wireguard
+            write_wireguard(self.cfg, self.state)
+
     def _send_voice(self, frame: VoiceFrame) -> None:
         if self.transport and self.voice_addr and self.connected:
             self.transport.sendto(frame.pack(), self.voice_addr)
@@ -577,24 +621,38 @@ class EdgeAgent:
 
     async def control_loop(self) -> None:
         backoff = 1
-        url = self._control_url().replace("http", "ws", 1) + "/edge/ws"
+        attempt = 0
+        self.redirect_to = None
         while True:
+            cands = self._candidates()
+            server = cands[attempt % len(cands)]
+            url = server["control_url"].rstrip("/").replace("http", "ws", 1) + "/edge/ws"
+            redirected = self.redirect_to is not None
             try:
-                async with websockets.connect(url, open_timeout=5, ping_interval=5, ping_timeout=5,
+                async with websockets.connect(url, open_timeout=4, ping_interval=5, ping_timeout=5,
                                               close_timeout=2) as ws:
                     self.ws = ws
                     await ws.send(json.dumps({"type": Msg.HELLO, "device_id": self.device_id,
                                               "device_secret": self.state.get("device_secret"),
                                               "version": __version__, "vocoders": self.vocoders(),
-                                              "mode": self.mode}))
+                                              "mode": self.mode, "redirected": redirected}))
                     ack = json.loads(await asyncio.wait_for(ws.recv(), 10))
+                    self.redirect_to = None
+                    if ack.get("type") == "redirect":     # cluster load balancing / draining
+                        self._learn_servers(ack.get("servers") or [])
+                        self.redirect_to = (ack.get("server") or {}).get("index")
+                        log.info("server %s sent this site to server %s", server.get("index"), self.redirect_to)
+                        attempt = 0
+                        continue
                     if ack.get("type") != Msg.HELLO_ACK:
                         raise ConnectionError(f"rejected: {ack}")
                     self.voice_key = ack["voice_key"]
-                    host = urlparse(self._control_url()).hostname
-                    self.voice_addr = ((self.state.get("wireguard") or {}).get("voice_host") if not self.cfg.get("control_url") else host,
-                                       ack.get("voice_port", 50000))
-                    self.connected, self.last_link_ok, backoff = True, time.time(), 1
+                    self._learn_servers(ack.get("servers") or [])
+                    if ack.get("node"):
+                        self.state.set(server_index=ack["node"])
+                    host = server.get("voice_host") or urlparse(url).hostname
+                    self.voice_addr = (host, int(server.get("voice_port") or ack.get("voice_port", 50000)))
+                    self.connected, self.last_link_ok, backoff, attempt = True, time.time(), 1, 0
                     self._keepalive()
                     log.info("connected to central %s (voice %s:%s)", url, *self.voice_addr)
                     hb = self._task(self._heartbeat_loop())
@@ -613,8 +671,12 @@ class EdgeAgent:
             self.connected, self.ws = False, None
             for call_id in list(self.inbound):
                 self._call_end(call_id)
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, 8)
+            attempt += 1
+            if attempt % len(cands):          # try the next server of the cluster right away
+                await asyncio.sleep(0.5)
+            else:
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 8)
 
     async def _restore_after_config(self) -> None:
         await asyncio.sleep(0.5)  # config arrives right after hello_ack

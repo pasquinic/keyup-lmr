@@ -24,7 +24,7 @@ from lmrcommon.modes import MODE_CODEC, PACKET_INTERFACES, Codec, SystemMode
 from lmrcommon.protocol import (FrameType, Flags, Msg, VoiceFrame, parse_keepalive, verify_keepalive)
 
 from ..config import settings
-from ..db import session_scope
+from ..db import fresh_scope, read_scope, session_scope, writer
 from ..models import (CallRecord, Channel, EdgeDevice, Site, Subscriber, SystemSetting, TalkGroup,
                       TalkgroupPatch, DEFAULT_SYSTEM_SETTINGS, now)
 from .rules import Affiliations, link_groups, site_list
@@ -127,6 +127,37 @@ class EdgeSession(Endpoint):
         await self.send({"type": Msg.CALL_END, "call_id": call.call_id, "tg": call.tg, "reason": reason})
 
 
+class PeerNode(Endpoint):
+    """Another KeyUp server in the cluster. It hears every call that starts on this node (simulcast) and
+    gets the frames exactly as received; it fans them out to its own endpoints."""
+
+    def __init__(self, ctl: "CallController", index: int, name: str):
+        self.ctl, self.index = ctl, index
+        self.key = f"peer:{index}"
+        self.label = f"server {name}"
+        self.codec = Codec.ULAW
+        self.site_id = 0
+
+    def listens(self, group: frozenset) -> bool:
+        return True
+
+    def send_frame(self, frame: VoiceFrame) -> None:
+        self.send_raw(frame.pack())
+
+    def send_raw(self, data: bytes) -> None:
+        if self.ctl.cluster is not None:
+            self.ctl.cluster.send_voice(self.index, data)
+
+    async def call_started(self, call: "Call", channels: list[int]) -> None:
+        # only the node where the talker is announces a transmission (a relayed call is not re-announced)
+        if self.ctl.cluster is not None and not call.src_key.startswith("peer:"):
+            self.ctl.cluster.send(self.index, {"t": "call_start", **call.wire()})
+
+    async def call_ended(self, call: "Call", reason: str) -> None:
+        if self.ctl.cluster is not None:
+            self.ctl.cluster.send(self.index, {"t": "call_end", "call_id": call.call_id, "reason": reason})
+
+
 @dataclass
 class Call:
     call_id: int
@@ -146,10 +177,19 @@ class Call:
     hang_until: float = 0.0
     dests: dict[str, list[int]] = field(default_factory=dict)  # endpoint key -> channel ids
     frames: int = 0
-    record_id: int | None = None
+    record_uid: str = ""                 # call record key (written by the owner node)
+    owner: int = 0                       # cluster node that started the call (records it)
+    tx_started: float = field(default_factory=time.time)   # start of the current transmission
     seq: int = 0
     linked: frozenset = frozenset()      # talkgroups this call holds the floor on (patches)
     parrot: list | None = None           # recorded (codec, payload) frames to echo back
+
+    def wire(self) -> dict:
+        """What other cluster nodes need to carry this call."""
+        return {"call_id": self.call_id, "tg": self.tg, "src_id": self.src_id, "src_site": self.src_site,
+                "priority": self.priority, "hang_ms": self.hang_ms, "codec": self.codec.name,
+                "emergency": self.emergency, "via_sip": self.via_sip, "started": self.started,
+                "tx_started": self.tx_started, "owner": self.owner, "uid": self.record_uid, "state": self.state}
 
     def summary(self, ctl: "CallController") -> dict:
         return {
@@ -159,6 +199,7 @@ class Call:
             "emergency": self.emergency, "via_sip": self.via_sip, "started": self.started,
             "dests": [ctl.endpoint_label(k) for k in self.dests], "frames": self.frames,
             "linked": sorted(self.linked - {self.tg}), "parrot": self.parrot is not None or self.src_key.startswith("parrot:"),
+            "owner": self.owner, "remote": self.src_key.startswith("peer:"),
         }
 
 
@@ -183,15 +224,29 @@ class CallController:
         self.aff_timeout = 1800.0
         self._parrot_ids = itertools.count(1)
         self.recorder = None   # services/recorder.Recorder, set by main
+        self.max_call_s = 300.0
+        self.cluster = None    # services/cluster.Cluster when clustered (set by main)
+        self.node_index = 0
+        self.lost_calls: set[int] = set()   # remote calls that lost a contention here (drop their frames)
+        self.peer_nodes: dict[int, PeerNode] = {}
 
     @property
     def sip_legs(self) -> dict[str, Endpoint]:   # older name, used by the SIP gateway
         return self.legs
 
+    def new_call_id(self) -> int:
+        """Call ids are unique across the cluster: the node number sits in the top bits."""
+        return ((self.node_index & 0x7F) << 24) | (next(self._ids) & 0xFFFFFF)
+
+    def local_legs(self) -> dict[str, Endpoint]:
+        return {k: v for k, v in self.legs.items() if not k.startswith("peer:")}
+
     # -------------------------------------------------------------- helpers
     def endpoint(self, key: str) -> Endpoint | None:
         if key.startswith("site:"):
             return self.sessions.get(int(key[5:]))
+        if key.startswith("peer:"):
+            return self.peer_nodes.get(int(key[5:]))
         return self.legs.get(key)
 
     def endpoint_label(self, key: str) -> str:
@@ -202,7 +257,14 @@ class CallController:
         return self.unit_aliases.get(uid, str(uid) if uid else "unknown")
 
     def refresh_names(self) -> None:
-        with session_scope() as db:
+        try:
+            self._refresh_names(fresh_scope)
+        except Exception as e:   # primary unreachable (failover): the local replica will do
+            log.warning("reading configuration from the primary failed (%s); using the local copy", e)
+            self._refresh_names(read_scope)
+
+    def _refresh_names(self, scope) -> None:
+        with scope() as db:
             tgs = db.query(TalkGroup).all()
             self.tg_names = {t.id: t.name for t in tgs}
             self.tg_rules = {t.id: {"site_ids": site_list(t.site_ids), "affiliated_only": t.affiliated_only,
@@ -211,6 +273,7 @@ class CallController:
             self.links = link_groups([p.to_dict() for p in db.query(TalkgroupPatch).all()])
             sysset = get_system_settings(db)
             self.aff_timeout = float(sysset.get("affiliation_timeout_s", 1800))
+            self.max_call_s = float(sysset.get("max_call_s", 300))
         if self.recorder is not None:
             self.recorder.refresh(sysset)
 
@@ -255,7 +318,7 @@ class CallController:
         sess = self.sessions.get(site_id)
         if not sess:
             return
-        with session_scope() as db:
+        with read_scope() as db:
             cfg = self.build_config(db, site_id)
             site = db.get(Site, site_id)
             sess.codec = self.site_codec(site, sess.vocoders)
@@ -282,8 +345,12 @@ class CallController:
                 pass
         self.sessions[sess.site_id] = sess
         self._set_site_status(sess.site_id, "online", connected=True, device_id=sess.device_id)
-        await sess.send({"type": Msg.HELLO_ACK, "site_id": sess.site_id, "voice_key": sess.voice_key,
-                         "voice_port": settings.voice_port, "server_time": time.time()})
+        ack = {"type": Msg.HELLO_ACK, "site_id": sess.site_id, "voice_key": sess.voice_key,
+               "voice_port": settings.voice_port, "server_time": time.time()}
+        if self.cluster is not None and self.cluster.enabled:
+            ack.update(node=self.node_index, servers=self.cluster.servers_for_clients())
+            self.cluster.broadcast({"t": "site_online", "site": sess.site_id})
+        await sess.send(ack)
         await self.push_config(sess.site_id)
         bus.publish("site", site_id=sess.site_id, status="online")
         log.info("edge site %d (%s) connected from %s", sess.site_id, sess.label, sess.remote_ip)
@@ -307,20 +374,24 @@ class CallController:
 
     def _set_site_status(self, site_id: int, status: str, connected: bool | None = None,
                          device_id: int | None = None, telemetry: dict | None = None) -> None:
-        with session_scope() as db:
-            site = db.get(Site, site_id)
-            if site:
-                site.status = status
-                site.last_seen = now()
-            if device_id:
-                dev = db.get(EdgeDevice, device_id)
-                if dev:
-                    if connected is not None:
-                        dev.connected = connected
-                    dev.last_seen = now()
-                    if telemetry is not None:
-                        dev.telemetry = json.dumps(telemetry)
-                        dev.agent_version = telemetry.get("version", dev.agent_version)
+        writer.submit(lambda db: self._write_site_status(db, site_id, status, connected, device_id, telemetry),
+                      f"site {site_id} status")
+
+    @staticmethod
+    def _write_site_status(db, site_id, status, connected, device_id, telemetry) -> None:
+        site = db.get(Site, site_id)
+        if site:
+            site.status = status
+            site.last_seen = now()
+        if device_id:
+            dev = db.get(EdgeDevice, device_id)
+            if dev:
+                if connected is not None:
+                    dev.connected = connected
+                dev.last_seen = now()
+                if telemetry is not None:
+                    dev.telemetry = json.dumps(telemetry)
+                    dev.agent_version = telemetry.get("version", dev.agent_version)
 
     async def handle_edge_message(self, sess: EdgeSession, msg: dict) -> None:
         t = msg.get("type")
@@ -343,24 +414,30 @@ class CallController:
     def _seen_unit(self, unit: int, site_id: int, tg: int | None) -> None:
         if not unit:
             return
-        with session_scope() as db:
+        seen = now()
+
+        def write(db):
             s = db.get(Subscriber, unit)
             if s:
-                s.last_site_id, s.last_seen = site_id, now()
+                s.last_site_id, s.last_seen = site_id, seen
                 if tg:
                     s.last_tg_id = tg
+        writer.submit(write, f"unit {unit} seen")
 
     def _store_site_trunking_logs(self, site_id: int, calls: list[dict]) -> None:
-        with session_scope() as db:
-            for c in calls:
-                start = dt.datetime.utcfromtimestamp(c.get("started", time.time()))
-                db.add(CallRecord(call_id=0, talkgroup_id=c.get("tg", 0), source_id=c.get("src", 0),
-                                  source_site_id=site_id, source_channel_id=c.get("channel"),
-                                  started_at=start, ended_at=start + dt.timedelta(seconds=c.get("duration", 0)),
-                                  duration_s=c.get("duration", 0), site_trunking=True,
-                                  dest_sites=json.dumps([f"site:{site_id}"]), result=c.get("result", "granted")))
+        writer.submit(lambda db: self._write_trunking_logs(db, site_id, calls), f"site {site_id} call log")
         bus.publish("calls_imported", site_id=site_id, count=len(calls))
-        log.info("imported %d site-trunking call records from site %d", len(calls), site_id)
+        log.info("importing %d site-trunking call records from site %d", len(calls), site_id)
+
+    def _write_trunking_logs(self, db, site_id: int, calls: list[dict]) -> None:
+        for c in calls:
+            start = dt.datetime.utcfromtimestamp(c.get("started", time.time()))
+            db.add(CallRecord(call_id=0, talkgroup_id=c.get("tg", 0), source_id=c.get("src", 0),
+                              source_site_id=site_id, source_channel_id=c.get("channel"),
+                              started_at=start, ended_at=start + dt.timedelta(seconds=c.get("duration", 0)),
+                              duration_s=c.get("duration", 0), site_trunking=True,
+                              dest_sites=json.dumps([f"site:{site_id}"]), result=c.get("result", "granted"),
+                              node_index=self.node_index))
 
     # ------------------------------------------------------------ floor control
     def _authorize(self, db, tg: TalkGroup | None, unit: int, sysset: dict, site_id: int = 0) -> str | None:
@@ -415,13 +492,19 @@ class CallController:
                     chans.append(cid)
             if chans:
                 dests[sess.key] = chans
+        from_peer = exclude_key.startswith("peer:")
         for key, leg in self.legs.items():
-            if key != exclude_key and leg.listens(group):
+            if key == exclude_key or (from_peer and key.startswith("peer:")):
+                continue        # a call from another node is only fanned out to this node's own endpoints
+            if leg.listens(group):
                 dests[key] = []
         return dests
 
     async def request_call(self, src: Endpoint, msg: dict) -> dict:
-        """Floor request from an edge (COR) or SIP leg (DTMF/VOX). Returns grant/deny message."""
+        """Floor request from an edge (COR) or a leg (SIP, PoC, console). Returns the grant / deny message.
+
+        Reads come from the local database (still there during a failover); the call record is written
+        through the write queue, so a slow or failing-over primary never delays a key-up."""
         tg_id = int(msg.get("tg") or 0)
         channel = msg.get("channel")
         unit = int(msg.get("src") or 0)
@@ -430,63 +513,64 @@ class CallController:
             src_codec = Codec[msg["codec"]] if msg.get("codec") else src.codec
         except KeyError:
             src_codec = src.codec
-        with session_scope() as db:
+        with read_scope() as db:
             sysset = get_system_settings(db)
             tg = db.get(TalkGroup, tg_id)
             reason = self._authorize(db, tg, unit, sysset, src.site_id)
             prio = (EMERGENCY_PRIORITY if emergency and tg and tg.emergency_enabled else (tg.priority if tg else 0))
             prio = max(prio, int(msg.get("priority") or 0))   # dispatch consoles with call priority
             hang = tg.hang_time_ms if tg else int(sysset["default_hang_time_ms"])
+            dests = self._destinations(db, tg_id, src.key, channel, src.site_id) if not reason else {}
 
-            existing = self.floor_call(tg_id)
-            if not reason and existing and existing.state == "active" and existing.src_key != src.key:
-                if prio > existing.priority:
-                    await self._preempt(existing)
-                else:
-                    reason = "busy"
-            if reason:
-                self.stats["calls_denied"] += 1
-                db.add(CallRecord(call_id=0, talkgroup_id=tg_id, source_id=unit, source_site_id=src.site_id,
-                                  source_channel_id=channel, result=f"denied:{reason}", ended_at=now()))
-                deny = {"type": Msg.CALL_DENY, "tg": tg_id, "channel": channel, "reason": reason}
-                bus.publish("call_denied", tg=tg_id, src=unit, site=src.site_id, reason=reason)
-                if isinstance(src, EdgeSession):
-                    await src.send(deny)
-                return deny
-
-            self.affiliations.heard(unit, src.site_id, tg_id)
-            dests = self._destinations(db, tg_id, src.key, channel, src.site_id)
-            existing = self.floor_call(tg_id)
-            if existing:  # reuse during hang time (or same source re-key): keep call id, update floor
-                call = existing
-                old_dests = dict(call.dests)
-                call.src_key, call.src_site, call.src_channel, call.src_id = src.key, src.site_id, channel, unit
-                call.codec, call.state, call.last_voice = src_codec, "active", time.time()
-                call.tg = tg_id  # a reply may come in on the other side of a patch
-                call.emergency, call.priority = call.emergency or emergency, max(call.priority, prio)
-                call.dests = dests
-                self.transcoder.close(call.call_id)
-                for key in set(old_dests) - set(dests):
-                    ep = self.endpoint(key)
-                    if ep:
-                        await ep.call_started(call, [])
+        existing = self.floor_call(tg_id)
+        if not reason and existing and existing.state == "active" and existing.src_key != src.key:
+            if prio > existing.priority:
+                await self._preempt(existing)
             else:
-                call = Call(call_id=next(self._ids) & 0xFFFFFFFF, tg=tg_id, priority=prio, hang_ms=hang,
-                            src_key=src.key, src_site=src.site_id, src_channel=channel, src_id=unit,
-                            codec=src_codec, emergency=emergency, via_sip=src.key.startswith("sip:"), dests=dests,
-                            linked=self.linked(tg_id))
-                if self.tg_rules.get(tg_id, {}).get("parrot"):
-                    call.parrot = []
-                rec = CallRecord(call_id=call.call_id, talkgroup_id=tg_id, source_id=unit,
-                                 source_site_id=src.site_id, source_channel_id=channel,
-                                 source_codec=src_codec.name, emergency=call.emergency, via_sip=call.via_sip,
-                                 dest_sites=json.dumps(list(dests)))
-                db.add(rec)
-                db.flush()
-                call.record_id = rec.id
-                self.calls[call.call_id] = call
-                for t in call.linked:
-                    self.tg_calls[t] = call.call_id
+                reason = "busy"
+        if reason:
+            self.stats["calls_denied"] += 1
+            node = self.node_index
+            writer.submit(lambda db: db.add(CallRecord(call_id=0, talkgroup_id=tg_id, source_id=unit,
+                                                       source_site_id=src.site_id, source_channel_id=channel,
+                                                       result=f"denied:{reason}", ended_at=now(), node_index=node)),
+                          "call denied")
+            deny = {"type": Msg.CALL_DENY, "tg": tg_id, "channel": channel, "reason": reason}
+            bus.publish("call_denied", tg=tg_id, src=unit, site=src.site_id, reason=reason)
+            if isinstance(src, EdgeSession):
+                await src.send(deny)
+            return deny
+
+        self.affiliations.heard(unit, src.site_id, tg_id)
+        if self.cluster is not None:
+            self.cluster.broadcast({"t": "aff", "unit": unit, "site": src.site_id, "tg": tg_id})
+        existing = self.floor_call(tg_id)
+        t = time.time()
+        if existing:  # reuse during hang time (or same source re-key): keep call id, update floor
+            call = existing
+            old_dests = dict(call.dests)
+            call.src_key, call.src_site, call.src_channel, call.src_id = src.key, src.site_id, channel, unit
+            call.codec, call.state, call.last_voice, call.tx_started = src_codec, "active", t, t
+            call.tg = tg_id  # a reply may come in on the other side of a patch
+            call.emergency, call.priority = call.emergency or emergency, max(call.priority, prio)
+            call.dests = dests
+            self.transcoder.close(call.call_id)
+            for key in set(old_dests) - set(dests):
+                ep = self.endpoint(key)
+                if ep:
+                    await ep.call_started(call, [])
+        else:
+            call = Call(call_id=self.new_call_id(), tg=tg_id, priority=prio, hang_ms=hang,
+                        src_key=src.key, src_site=src.site_id, src_channel=channel, src_id=unit,
+                        codec=src_codec, emergency=emergency, via_sip=src.key.startswith("sip:"), dests=dests,
+                        linked=self.linked(tg_id), owner=self.node_index, started=t, tx_started=t)
+            if self.tg_rules.get(tg_id, {}).get("parrot"):
+                call.parrot = []
+            call.record_uid = f"{self.node_index}-{call.call_id}-{int(t)}"
+            self._write_call_start(call)
+            self.calls[call.call_id] = call
+            for lt in call.linked:
+                self.tg_calls[lt] = call.call_id
         self._seen_unit(unit, src.site_id, tg_id)
         self.stats["calls_granted"] += 1
 
@@ -500,6 +584,28 @@ class CallController:
                 await ep.call_started(call, chans)
         bus.publish("call_start", call=call.summary(self))
         return grant
+
+    def _write_call_start(self, call: Call) -> None:
+        rec = dict(call_id=call.call_id, talkgroup_id=call.tg, source_id=call.src_id, source_site_id=call.src_site,
+                   source_channel_id=call.src_channel, source_codec=call.codec.name, emergency=call.emergency,
+                   via_sip=call.via_sip, dest_sites=json.dumps(list(call.dests)), uid=call.record_uid,
+                   node_index=self.node_index, started_at=dt.datetime.utcfromtimestamp(call.started))
+        writer.submit(lambda db: db.add(CallRecord(**rec)), f"call {call.call_id} start")
+
+    def _write_call_end(self, call: Call, reason: str, transcoded: bool) -> None:
+        uid, dur, frames = call.record_uid, round(time.time() - call.started, 2), call.frames
+        dests = json.dumps([k for k in call.dests if not k.startswith("peer:")])
+        ended = now()
+
+        def write(db):
+            rec = db.query(CallRecord).filter(CallRecord.uid == uid).first()
+            if rec:
+                rec.ended_at, rec.duration_s, rec.frames = ended, dur, frames
+                rec.transcoded = transcoded
+                rec.dest_sites = dests
+                if reason == "preempted":
+                    rec.result = "preempted"
+        writer.submit(write, f"call {call.call_id} end")
 
     async def _preempt(self, call: Call) -> None:
         ep = self.endpoint(call.src_key)
@@ -515,7 +621,7 @@ class CallController:
         """Register a leg (or re-check what it listens to) and join it to calls already in progress."""
         self.legs[leg.key] = leg
         for call in list(self.calls.values()):
-            if call.src_key == leg.key:
+            if call.src_key == leg.key or (leg.key.startswith("peer:") and call.src_key.startswith("peer:")):
                 continue
             wants = leg.listens(call.linked | {call.tg})
             if wants and leg.key not in call.dests:
@@ -545,6 +651,8 @@ class CallController:
             return
         call.state = "hang"
         call.hang_until = time.time() + call.hang_ms / 1000
+        if self.cluster is not None and not call.src_key.startswith("peer:"):
+            self.cluster.broadcast({"t": "call_hang", "call_id": call.call_id})
         bus.publish("call_hang", call=call.summary(self))
 
     async def end_call(self, call_id: int, reason: str = "ended") -> None:
@@ -568,31 +676,26 @@ class CallController:
                 except Exception as e:
                     log.debug("call_end to %s failed: %s", key, e)
         src = self.endpoint(call.src_key)
-        if src is not None and call.src_key not in call.dests and reason not in ("source_disconnected",):
+        if src is not None and call.src_key not in call.dests and reason not in ("source_disconnected",) \
+                and not call.src_key.startswith("peer:"):
             try:
                 await src.call_ended(call, reason)
             except Exception:
                 pass
         dur = time.time() - call.started
-        with session_scope() as db:
-            rec = db.get(CallRecord, call.record_id) if call.record_id else None
-            if rec:
-                rec.ended_at, rec.duration_s, rec.frames = now(), round(dur, 2), call.frames
-                rec.transcoded = transcoded
-                rec.dest_sites = json.dumps(list(call.dests))
-                if reason == "preempted":
-                    rec.result = "preempted"
+        if call.record_uid and call.owner == self.node_index:
+            self._write_call_end(call, reason, transcoded)
         bus.publish("call_end", call_id=call_id, tg=call.tg, reason=reason, duration=round(dur, 1))
 
     async def _parrot_playback(self, orig: Call, recording: list, src_key: str, channel: int | None) -> None:
         """Echo a parrot-talkgroup transmission back to the radio that sent it."""
-        with session_scope() as db:
+        with read_scope() as db:
             delay = int(get_system_settings(db).get("parrot_delay_ms", 1000)) / 1000
         await asyncio.sleep(delay)
         ep = self.endpoint(src_key)
         if not ep or not recording or self.floor_call(orig.tg):
             return
-        call = Call(call_id=next(self._ids) & 0xFFFFFFFF, tg=orig.tg, priority=orig.priority, hang_ms=0,
+        call = Call(call_id=self.new_call_id(), tg=orig.tg, priority=orig.priority, hang_ms=0,
                     src_key=f"parrot:{next(self._parrot_ids)}", src_site=0, src_channel=None, src_id=orig.src_id,
                     codec=ep.codec, dests={src_key: [channel] if channel else []}, linked=frozenset({orig.tg}))
         self.calls[call.call_id] = call
@@ -611,6 +714,205 @@ class CallController:
             await asyncio.sleep(max(0.0, t0 + (i + 1) * 0.02 - loop.time()))
         await self.end_call(call.call_id, "parrot_done")
 
+    # ============================================================ cluster
+    def add_peer_node(self, peer) -> None:
+        pn = self.peer_nodes.get(peer.index)
+        if pn is None:
+            self.peer_nodes[peer.index] = PeerNode(self, peer.index, peer.name)
+        else:
+            pn.label = f"server {peer.name}"
+
+    async def peer_link_up(self, index: int) -> None:
+        pn = self.peer_nodes.get(index)
+        if pn is not None:
+            await self.attach_leg(pn)      # also tells it about calls already running here
+
+    async def peer_lost(self, index: int) -> None:
+        pn = self.peer_nodes.get(index)
+        if pn is not None:
+            await self.detach_leg(pn, "node_lost")
+        for cid in [c for c, call in self.calls.items() if call.owner == index and call.state == "hang"]:
+            await self.end_call(cid, "node_lost")
+
+    async def remove_peer_node(self, index: int) -> None:
+        await self.peer_lost(index)
+        self.peer_nodes.pop(index, None)
+
+    def drain_clients_soon(self) -> None:
+        """Draining: hand every edge, phone and console to the other servers, a few at a time."""
+        async def go():
+            for sess in list(self.sessions.values()):
+                target = self.cluster.redirect_target("site") if self.cluster else None
+                try:
+                    if target is not None:
+                        await sess.send({"type": "redirect", "server": target,
+                                         "servers": self.cluster.servers_for_clients()})
+                    await sess.ws.close(code=4010)
+                except Exception:
+                    pass
+                await asyncio.sleep(0.5)
+            for leg in list(self.local_legs().values()):
+                ws = getattr(leg, "ws", None)
+                if ws is not None:
+                    try:
+                        await ws.close(code=4010)
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.2)
+        asyncio.get_running_loop().create_task(go())
+
+    def _ckey(self, call: Call) -> tuple:
+        """Contention order, the same on every node: priority, then earlier start, then lower node."""
+        node = int(call.src_key[5:]) if call.src_key.startswith("peer:") else self.node_index
+        return (call.priority, -round(call.tx_started, 3), -node)
+
+    async def on_cluster_message(self, index: int, m: dict) -> None:
+        t = m.get("t")
+        if t == "call_start":
+            await self._remote_call_start(index, m)
+        elif t == "call_hang":
+            call = self.calls.get(int(m["call_id"]))
+            if call and call.src_key == f"peer:{index}" and call.state == "active":
+                call.state, call.hang_until = "hang", time.time() + call.hang_ms / 1000
+                bus.publish("call_hang", call=call.summary(self))
+        elif t == "call_end":
+            cid = int(m["call_id"])
+            self.lost_calls.discard(cid)
+            call = self.calls.get(cid)
+            if call and (call.src_key == f"peer:{index}" or (call.owner == index and call.state == "hang")):
+                await self.end_call(cid, str(m.get("reason") or "ended"))
+        elif t == "aff":
+            self.affiliations.heard(int(m.get("unit") or 0), int(m.get("site") or 0), int(m.get("tg") or 0))
+        elif t == "site_online":
+            sess = self.sessions.get(int(m["site"]))
+            if sess is not None:     # the site moved to another server: drop the stale session here
+                log.info("site %d is now on node %d; closing its old session here", sess.site_id, index)
+                await self.unregister_edge(sess, "moved")
+                try:
+                    await sess.ws.close()
+                except Exception:
+                    pass
+
+    async def _remote_call_start(self, index: int, m: dict) -> None:
+        cid, tg = int(m["call_id"]), int(m["tg"])
+        key = f"peer:{index}"
+        try:
+            codec = Codec[m.get("codec", "ULAW")]
+        except KeyError:
+            codec = Codec.ULAW
+        remote = (int(m.get("priority") or 0), -round(float(m.get("tx_started") or time.time()), 3), -index)
+        call = self.calls.get(cid)
+        if call is not None:
+            if call.state == "active" and call.src_key != key:
+                if self._ckey(call) > remote:
+                    return                                   # ours stays; that node preempts its talker
+                await self._yield_transmission(call)
+            old = set(call.dests)
+            call.src_key, call.src_site, call.src_channel = key, int(m.get("src_site") or 0), None
+            call.src_id, call.codec, call.state = int(m.get("src_id") or 0), codec, "active"
+            call.tg, call.tx_started, call.last_voice = tg, float(m.get("tx_started") or time.time()), time.time()
+            call.emergency = call.emergency or bool(m.get("emergency"))
+            call.priority = max(call.priority, int(m.get("priority") or 0))
+            call.owner = int(m.get("owner") or call.owner or index)
+            call.record_uid = m.get("uid") or call.record_uid
+            with read_scope() as db:
+                call.dests = self._destinations(db, tg, key, None, call.src_site)
+            self.transcoder.close(cid)
+            for k in old - set(call.dests):
+                ep = self.endpoint(k)
+                if ep:
+                    await ep.call_started(call, [])
+        else:
+            floor = self.floor_call(tg)
+            if floor is not None:
+                if floor.state == "active" and self._ckey(floor) > remote:
+                    self.lost_calls.add(cid)
+                    if len(self.lost_calls) > 5000:
+                        self.lost_calls.clear()
+                    return
+                if floor.state == "active" and not floor.src_key.startswith("peer:"):
+                    await self._preempt(floor)
+                else:
+                    await self.end_call(floor.call_id, "superseded" if floor.state == "hang" else "preempted")
+            self.lost_calls.discard(cid)
+            with read_scope() as db:
+                dests = self._destinations(db, tg, key, None, int(m.get("src_site") or 0))
+            call = Call(call_id=cid, tg=tg, priority=int(m.get("priority") or 0), hang_ms=int(m.get("hang_ms") or 0),
+                        src_key=key, src_site=int(m.get("src_site") or 0), src_channel=None,
+                        src_id=int(m.get("src_id") or 0), codec=codec, emergency=bool(m.get("emergency")),
+                        via_sip=bool(m.get("via_sip")), dests=dests, linked=self.linked(tg),
+                        started=float(m.get("started") or time.time()),
+                        tx_started=float(m.get("tx_started") or time.time()),
+                        owner=int(m.get("owner") or index), record_uid=m.get("uid") or "")
+            if m.get("state") == "hang":
+                call.state, call.hang_until = "hang", time.time() + call.hang_ms / 1000
+            self.calls[cid] = call
+            for lt in call.linked:
+                self.tg_calls[lt] = cid
+        for k, chans in call.dests.items():
+            ep = self.endpoint(k)
+            if ep:
+                await ep.call_started(call, chans)
+        bus.publish("call_start", call=call.summary(self))
+
+    async def _yield_transmission(self, call: Call) -> None:
+        """A higher-ranked talker on another node takes over this call: preempt the local talker."""
+        ep = self.endpoint(call.src_key)
+        if isinstance(ep, EdgeSession):
+            await ep.send({"type": Msg.CALL_DENY, "tg": call.tg, "channel": call.src_channel,
+                           "call_id": call.call_id, "reason": "preempted"})
+        elif ep is not None and not call.src_key.startswith("peer:"):
+            await ep.preempted(call)
+
+    def route_peer_frame(self, index: int, frame: VoiceFrame) -> None:
+        if frame.type == FrameType.KEEPALIVE or frame.call_id in self.lost_calls:
+            return
+        key = f"peer:{index}"
+        call = self.calls.get(frame.call_id)
+        if call is None and frame.type != FrameType.VOICE_END:
+            # the frame beat the call-start message: open the call from the frame header, unless the
+            # talkgroup is busy here (then the call-start message decides who wins)
+            if self.floor_call(frame.tg) is not None:
+                return
+            prio = EMERGENCY_PRIORITY if frame.flags & Flags.EMERGENCY else 0
+            t = time.time()
+            with read_scope() as db:
+                tg = db.get(TalkGroup, frame.tg)
+                if tg is not None and not frame.flags & Flags.EMERGENCY:
+                    prio = tg.priority
+                hang = tg.hang_time_ms if tg else 3000
+                dests = self._destinations(db, frame.tg, key, None, frame.site)
+            call = Call(call_id=frame.call_id, tg=frame.tg, priority=prio, hang_ms=hang, src_key=key,
+                        src_site=frame.site, src_channel=None, src_id=frame.src, codec=Codec(frame.codec),
+                        emergency=bool(frame.flags & Flags.EMERGENCY), dests=dests, linked=self.linked(frame.tg),
+                        owner=index, started=t, tx_started=t)
+            self.calls[call.call_id] = call
+            for lt in call.linked:
+                self.tg_calls[lt] = call.call_id
+            loop = asyncio.get_running_loop()
+            for k, chans in dests.items():
+                ep = self.endpoint(k)
+                if ep:
+                    loop.create_task(ep.call_started(call, chans))
+            bus.publish("call_start", call=call.summary(self))
+        elif call is not None and call.src_key != key and call.state == "hang" and frame.type != FrameType.VOICE_END:
+            # talkback from that node inside hang time: follow it now, the call-start message confirms it
+            t = time.time()
+            call.src_key, call.src_site, call.src_channel, call.src_id = key, frame.site, None, frame.src
+            call.codec, call.state, call.last_voice, call.tx_started = Codec(frame.codec), "active", t, t
+            call.tg = frame.tg
+            self.transcoder.close(call.call_id)
+            old = set(call.dests)
+            with read_scope() as db:
+                call.dests = self._destinations(db, frame.tg, key, None, frame.site)
+            loop = asyncio.get_running_loop()
+            for k in set(call.dests) | old:
+                ep = self.endpoint(k)
+                if ep:
+                    loop.create_task(ep.call_started(call, call.dests.get(k, [])))
+        if call is not None and call.src_key == key:
+            self.route_frame(key, frame)
+
     def network_status(self) -> dict:
         sites = []
         for sid, sess in sorted(self.sessions.items()):
@@ -625,8 +927,7 @@ class CallController:
         while True:
             await asyncio.sleep(0.2)
             t = time.time()
-            with session_scope() as db:
-                max_call = float(get_system_settings(db)["max_call_s"])
+            max_call = self.max_call_s
             for call in list(self.calls.values()):
                 if call.state == "hang" and t >= call.hang_until:
                     await self.end_call(call.call_id, "hang_expired")
@@ -657,11 +958,22 @@ class CallController:
         if frame.type == FrameType.VOICE_END:
             asyncio.get_running_loop().create_task(self.source_ended(call.call_id, src_key))
         targets: dict[Codec, list[Endpoint]] = {}
+        peers: list[Endpoint] = []
         for key in call.dests:
             ep = self.endpoint(key)
-            if ep:
-                for codec in self.dest_codecs(call, key, ep):
-                    targets.setdefault(codec, []).append(ep)
+            if ep is None:
+                continue
+            if key.startswith("peer:"):
+                peers.append(ep)       # other cluster nodes get the frame as received, they transcode
+                continue
+            for codec in self.dest_codecs(call, key, ep):
+                targets.setdefault(codec, []).append(ep)
+        if peers:
+            flags = frame.flags | (Flags.EMERGENCY if call.emergency else 0)
+            raw = VoiceFrame(frame.type, frame.codec, call.src_site, call.call_id, call.tg, call.src_id,
+                             call.seq, flags, frame.payload).pack()
+            for ep in peers:
+                ep.send_raw(raw)
         recording = self.recorder is not None and self.recorder.wants(call)
         if not targets and not recording:
             return
@@ -715,6 +1027,12 @@ class CallController:
                 self.addr_map[addr] = sess
                 log.info("site %d voice path bound to %s:%d", sess.site_id, *addr)
             return
+        if self.cluster is not None:
+            peer = self.cluster.voice_peer(addr)
+            if peer is not None:
+                self.cluster.stats["voice_rx"] += 1
+                self.route_peer_frame(peer, frame)
+                return
         sess = self.addr_map.get(addr)
         if not sess or frame.site != sess.site_id:
             self.stats["frames_dropped"] += 1
@@ -724,7 +1042,7 @@ class CallController:
     def status(self) -> dict:
         return {
             "sites_connected": len(self.sessions),
-            "sip_legs": len(self.sip_legs),
+            "sip_legs": len(self.local_legs()),
             "active_calls": [c.summary(self) for c in self.calls.values()],
             **self.stats,
         }

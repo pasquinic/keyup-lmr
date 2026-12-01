@@ -53,6 +53,7 @@ export interface Credentials {
   token: string;
   unit: number;
   alias: string;
+  servers?: string[]; // clustered KeyUp: every server of the cluster (learned from the server)
 }
 
 type WSLike = {
@@ -86,13 +87,37 @@ export class PocClient {
   private uplink: Uint8Array[] = [];
   private preGrant: Uint8Array[] = [];
   private pttHeld = false;
+  private servers: string[] = [];
+  private serverIdx = 0;
+  private failures = 0;
+  private redirecting = false;
+  private wasRedirected = false;
+  /** Called when the server list changes, so it can be saved with the credentials. */
+  onServers: ((servers: string[]) => void) | null = null;
 
   constructor(
     private creds: Credentials,
     private audio: AudioPort,
     private platform: string,
     private makeSocket: (url: string) => WSLike = (url) => new WebSocket(url) as unknown as WSLike,
-  ) {}
+  ) {
+    this.servers = uniq([creds.server, ...(creds.servers ?? [])]);
+  }
+
+  /** The server currently in use (a cluster may move the phone between servers). */
+  get server(): string {
+    return this.servers[this.serverIdx] ?? this.creds.server;
+  }
+
+  private learnServers(list: string[] | undefined): void {
+    if (!list || !list.length) return;
+    const cur = this.server;
+    const next = uniq([cur, ...list.map((s) => s.replace(/\/+$/, '')).filter(Boolean), this.creds.server]);
+    if (next.join() === this.servers.join()) return;
+    this.servers = next;
+    this.serverIdx = 0;
+    this.onServers?.(next);
+  }
 
   // ------------------------------------------------------------------ state
   subscribe(fn: (s: RadioState) => void): () => void {
@@ -127,7 +152,7 @@ export class PocClient {
   }
 
   private wsUrl(): string {
-    return this.creds.server.replace(/^http/i, 'ws').replace(/\/+$/, '') + '/poc/ws';
+    return this.server.replace(/^http/i, 'ws').replace(/\/+$/, '') + '/poc/ws';
   }
 
   private connect(): void {
@@ -136,8 +161,11 @@ export class PocClient {
     const ws = this.makeSocket(this.wsUrl());
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
+    const redirected = this.wasRedirected;
+    this.wasRedirected = false;
     ws.onopen = () => {
-      this.send({ t: 'auth', token: this.creds.token, app: APP_VERSION, platform: this.platform });
+      this.send({ t: 'auth', token: this.creds.token, app: APP_VERSION, platform: this.platform,
+        ...(redirected ? { redirected: true } : {}) });
     };
     ws.onmessage = (e) => {
       if (typeof e.data === 'string') this.onMessage(JSON.parse(e.data) as ServerMessage);
@@ -156,8 +184,17 @@ export class PocClient {
       if (this.state.link === 'refused' || this.stopped) return;
       this.set({ link: 'offline', rx: null });
       if (wasTx) this.notice('Connection lost');
-      this.reconnectTimer = setTimeout(() => this.connect(), this.backoff);
-      this.backoff = Math.min(this.backoff * 2, 15000);
+      if (this.redirecting) {
+        this.redirecting = false;
+        this.reconnectTimer = setTimeout(() => this.connect(), 100);
+        return;
+      }
+      // a cluster: try the next server straight away; back off once every server has failed
+      this.failures += 1;
+      if (this.servers.length > 1) this.serverIdx = (this.serverIdx + 1) % this.servers.length;
+      const fullCycle = this.servers.length <= 1 || this.failures % this.servers.length === 0;
+      this.reconnectTimer = setTimeout(() => this.connect(), fullCycle ? this.backoff : 500);
+      if (fullCycle) this.backoff = Math.min(this.backoff * 2, 15000);
     };
   }
 
@@ -180,11 +217,24 @@ export class PocClient {
   // ------------------------------------------------------------------ server messages
   private onMessage(m: ServerMessage): void {
     switch (m.t) {
+      case 'redirect': {
+        // the cluster balances phones between servers, or this server is being drained
+        this.learnServers(m.servers);
+        const url = m.url.replace(/\/+$/, '');
+        if (!this.servers.includes(url)) this.servers = [...this.servers, url];
+        this.serverIdx = this.servers.indexOf(url);
+        this.redirecting = true;
+        this.wasRedirected = true;     // the target must not send it on again
+        this.ws?.close(4010);
+        break;
+      }
       case 'auth_ok':
       case 'profile':
         this.applyProfile(m);
+        this.learnServers(m.servers);
         if (m.t === 'auth_ok') {
           this.backoff = 1000;
+          this.failures = 0;
           this.startPing();
           // restore the user's channel / scan choice after a reconnect
           if (this.state.selected && m.talkgroups.some((t) => t.id === this.state.selected)) {
@@ -359,4 +409,8 @@ export class PocClient {
     void this.audio.stopCapture();
     if (this.state.tx !== 'idle') this.set({ tx: 'idle', txTg: null, txStarted: 0 });
   }
+}
+
+function uniq(list: string[]): string[] {
+  return list.filter((s, i) => !!s && list.indexOf(s) === i);
 }

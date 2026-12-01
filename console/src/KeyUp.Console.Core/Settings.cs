@@ -74,7 +74,26 @@ public sealed class ConsoleSettings
     {
         PrivateKey = TunnelPrivateKey, Address = Tunnel.Address, ServerPublicKey = Tunnel.ServerPublicKey,
         Endpoint = Tunnel.Endpoint, AllowedIps = Tunnel.AllowedIps, PersistentKeepalive = Tunnel.PersistentKeepalive,
+        Peers = Tunnel.Peers,
     };
+
+    /// <summary>Clustered KeyUp: the other servers, learned from the server (home server first in Order).</summary>
+    public List<ServerEntry> Servers { get; set; } = new();
+
+    /// <summary>Take the server list from a profile. True when the tunnel's peers changed (tunnel must be redone).</summary>
+    public bool LearnServers(IReadOnlyList<ServerEntry> list)
+    {
+        if (list.Count == 0) return false;
+        Servers = list.ToList();
+        var peers = list.Where(x => x.WgPublicKey.Length > 0 && x.WgEndpoint.Length > 0 && x.HubIp.Length > 0)
+                        .Select(x => new TunnelPeer { PublicKey = x.WgPublicKey, Endpoint = x.WgEndpoint, AllowedIps = x.HubIp + "/32" })
+                        .ToList();
+        if (peers.Count == 0 || Tunnel.Address.Length == 0) return false;
+        bool changed = peers.Count != Tunnel.Peers.Count ||
+                       peers.Zip(Tunnel.Peers).Any(p => p.First.PublicKey != p.Second.PublicKey || p.First.Endpoint != p.Second.Endpoint);
+        if (changed) Tunnel.Peers = peers;
+        return changed;
+    }
 
     public void Apply(ActivationResult a, string server)
     {
@@ -88,7 +107,9 @@ public sealed class ConsoleSettings
         {
             Address = a.WireGuard.Address, ServerPublicKey = a.WireGuard.ServerPublicKey, Endpoint = a.WireGuard.Endpoint,
             AllowedIps = a.WireGuard.AllowedIps, PersistentKeepalive = a.WireGuard.PersistentKeepalive,
+            Peers = a.WireGuard.Peers,
         };
+        Servers = new();
         TunnelPrivateKey = a.WireGuard.PrivateKey;
     }
 
@@ -181,4 +202,16 @@ public static class Secret
         }
         finally { handle.Free(); }
     }
+}
+
+/// <summary>One server of a clustered KeyUp.</summary>
+public sealed class ServerEntry
+{
+    public int Index { get; set; }
+    public string Name { get; set; } = "";
+    public string TunnelUrl { get; set; } = "";
+    public string PublicUrl { get; set; } = "";
+    public string WgPublicKey { get; set; } = "";
+    public string WgEndpoint { get; set; } = "";
+    public string HubIp { get; set; } = "";
 }

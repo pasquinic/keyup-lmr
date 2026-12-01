@@ -40,7 +40,7 @@ import time
 from lmrcommon.modes import Codec
 from lmrcommon.protocol import FrameType, Msg, VoiceFrame
 
-from ..db import session_scope
+from ..db import fresh_scope, retryable, session_scope, writer
 from ..models import DispatchConsole, Subscriber, TalkgroupPatch, now
 from .rules import patch_members
 from .call_controller import Endpoint, get_system_settings
@@ -156,7 +156,7 @@ class DispatchGateway:
 
     # ------------------------------------------------------------ rules
     def _load(self, console_id: int) -> tuple[dict | None, dict | None, dict, str]:
-        with session_scope() as db:
+        with fresh_scope() as db:
             con = db.get(DispatchConsole, console_id)
             if not con or not con.token_hash:
                 return None, None, {}, "console_revoked"
@@ -170,22 +170,24 @@ class DispatchGateway:
             return con.to_dict(), sub.to_dict(), unit_view(db, sub, zones=list(con.zones)), ""
 
     def authenticate(self, token: str):
-        with session_scope() as db:
+        with fresh_scope() as db:
             con = db.query(DispatchConsole).filter(DispatchConsole.token_hash == token_hash(token or "-")).first() \
                 if token else None
             if not con:
                 return None, None, {}, "invalid_token"
-            con.last_seen = now()
             cid = con.id
+        seen = now()
+        writer.submit(lambda db: db.query(DispatchConsole).filter(DispatchConsole.id == cid).update({"last_seen": seen}),
+                      "console last seen")
         return self._load(cid)
 
     def _patches(self) -> list[dict]:
-        with session_scope() as db:
+        with fresh_scope() as db:
             return [{**d, "talkgroups": patch_members(d)} for d in
                     (p.to_dict() for p in db.query(TalkgroupPatch).order_by(TalkgroupPatch.id))]
 
     def _profile(self, s: ConsoleSession, kind: str) -> dict:
-        with session_scope() as db:
+        with fresh_scope() as db:
             sysset = get_system_settings(db)
         c = s.console
         return {"t": kind, "proto": 1, "console": {"id": c["id"], "name": c["name"]},
@@ -194,7 +196,17 @@ class DispatchGateway:
                 "rights": {"inhibit": c["can_inhibit"], "priority": c["call_priority"], "patch": c["can_patch"]},
                 "zones": s.zones, "talkgroups": list(s.talkgroups.values()), "patches": self._patches(),
                 "emergencies": {str(tg): e for tg, e in (self.poc.emergency if self.poc else {}).items() if e.get("on")},
-                "server_time": time.time()}
+                "server_time": time.time(),
+                **({"servers": self.servers()} if self.ctl.cluster is not None and self.ctl.cluster.enabled else {})}
+
+    @staticmethod
+    def _server_entry(s: dict) -> dict:
+        return {"index": s["index"], "name": s["name"], "tunnel_url": s["control_url"], "public_url": s["public_url"],
+                "wg_public_key": s["wg_public_key"], "wg_endpoint": s["wg_endpoint"], "hub_ip": s["hub_ip"]}
+
+    def servers(self) -> list[dict]:
+        """Clustered KeyUp: every server a console may use (tunnel + public address, tunnel peer)."""
+        return [self._server_entry(s) for s in self.ctl.cluster.servers_for_clients()]
 
     def _apply(self, s: ConsoleSession, con: dict, unit: dict, view: dict) -> None:
         s.console, s.unit = con, unit
@@ -217,6 +229,14 @@ class DispatchGateway:
             await ws.close(code=4003)
             log.info("console auth refused: %s", reason)
             return
+        cl = self.ctl.cluster
+        if cl is not None and cl.enabled and not first.get("redirected"):
+            target = cl.redirect_target("leg")          # cluster load balancing / draining
+            if target is not None:
+                await ws.send_text(json.dumps({"t": "redirect", "server": self._server_entry(target),
+                                               "servers": self.servers()}))
+                await ws.close(code=4010)
+                return
         s = ConsoleSession(self, ws, con, unit)
         s.transport = str(first.get("transport", "?"))[:16]
         self._apply(s, con, unit, view)
@@ -274,8 +294,13 @@ class DispatchGateway:
             await self._inhibit(s, int(m.get("unit") or 0), bool(m.get("on", True)))
         elif t == "patch":
             pid = m.get("id")
-            await self._patch(s, [int(x) for x in m.get("tgs") or []], bool(m.get("on", True)),
-                              int(pid) if pid not in (None, "") else None, str(m.get("name") or "")[:64])
+            try:
+                await self._patch(s, [int(x) for x in m.get("tgs") or []], bool(m.get("on", True)),
+                                  int(pid) if pid not in (None, "") else None, str(m.get("name") or "")[:64])
+            except Exception as e:
+                if not retryable(e):
+                    raise
+                await s.send({"t": "patch_result", "ok": False, "reason": "database_unavailable"})
         elif t == "emergency_clear":
             tg = int(m.get("tg") or 0)
             if self.poc and tg in self.poc.emergency:
@@ -313,11 +338,17 @@ class DispatchGateway:
         if not s.console.get("can_inhibit"):
             await s.send({"t": "inhibit_result", "unit": unit, "on": on, "ok": False, "reason": "not_allowed"})
             return
-        with session_scope() as db:
-            sub = db.get(Subscriber, unit)
-            ok = sub is not None and unit != s.unit_id
-            if ok:
-                sub.enabled = not on
+        try:
+            with session_scope() as db:
+                sub = db.get(Subscriber, unit)
+                ok = sub is not None and unit != s.unit_id
+                if ok:
+                    sub.enabled = not on
+        except Exception as e:
+            if not retryable(e):
+                raise
+            await s.send({"t": "inhibit_result", "unit": unit, "on": on, "ok": False, "reason": "database_unavailable"})
+            return
         await s.send({"t": "inhibit_result", "unit": unit, "on": on, "ok": ok,
                       "reason": "" if ok else ("own_radio_id" if unit == s.unit_id else "unknown_unit")})
         if ok:

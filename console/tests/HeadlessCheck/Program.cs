@@ -64,6 +64,37 @@ var mix = new Dictionary<string, bool>();
     mix["settings_routes"] = m2.UnselectRoute.Output == 1 && m2.SelectRoute == new AudioRoute(0, Side.Right)
                              && new ConsoleSettings { OutputDevice = "A", UnselectDevice = "A" }.SeparateUnselectDevice == false;
 }
+// Clustered KeyUp: tunnel with one peer per server, failover order, redirect preference
+{
+    var key = Convert.ToBase64String(new byte[32]);
+    var cspec = new TunnelSpec
+    {
+        PrivateKey = key, Address = "10.77.0.9/32", ServerPublicKey = key, Endpoint = "192.0.2.1:51820", AllowedIps = "10.77.0.1/32",
+        Peers = new()
+        {
+            new TunnelPeer { PublicKey = key, Endpoint = "192.0.2.1:51820", AllowedIps = "10.77.0.1/32" },
+            new TunnelPeer { PublicKey = key, Endpoint = "192.0.2.2:51820", AllowedIps = "10.77.255.2/32" },
+            new TunnelPeer { PublicKey = key, Endpoint = "192.0.2.3:51820", AllowedIps = "10.77.255.3/32" },
+        },
+    };
+    var cblob = WireGuardTunnel.BuildConfig(cspec);
+    int peerOff(int n) => WireGuardNt.InterfaceSize + n * (WireGuardNt.PeerSize + WireGuardNt.AllowedIpSize);
+    mix["tunnel_three_peers"] = cblob.Length == WireGuardNt.InterfaceSize + 3 * (WireGuardNt.PeerSize + WireGuardNt.AllowedIpSize)
+        && BitConverter.ToUInt32(cblob, 72) == 3 && cblob[peerOff(2) + 80 + 3] == 3                        // 192.0.2.3
+        && cblob[peerOff(1) + WireGuardNt.PeerSize + 2] == 255 && cblob[peerOff(1) + WireGuardNt.PeerSize + 18] == 32;
+    var cst = new ConsoleSettings { TunnelUrl = "http://10.77.0.1:8080", PublicUrl = "https://ks1", Tunnel = new TunnelSpec { Address = "10.77.0.9/32" } };
+    bool changed = cst.LearnServers(new List<ServerEntry>
+    {
+        new() { Index = 1, TunnelUrl = "http://10.77.0.1:8080", PublicUrl = "https://ks1", WgPublicKey = key, WgEndpoint = "ks1:51820", HubIp = "10.77.0.1" },
+        new() { Index = 2, TunnelUrl = "http://10.77.255.2:8080", PublicUrl = "https://ks2", WgPublicKey = key, WgEndpoint = "ks2:51820", HubIp = "10.77.255.2" },
+    });
+    var order = ConnectionPlan.Order(cst, tunnelUp: true);
+    var pref = ConnectionPlan.Order(cst, tunnelUp: true, preferIndex: 2);
+    mix["cluster_failover_order"] = changed && cst.Tunnel.Peers.Count == 2 && order.Count == 4
+        && order[0] == ("http://10.77.0.1:8080", "wireguard") && order[1] == ("https://ks1", "https")
+        && order[2] == ("http://10.77.255.2:8080", "wireguard") && pref[0] == ("http://10.77.255.2:8080", "wireguard")
+        && !cst.LearnServers(cst.Servers);
+}
 Emit(new { @event = "mixer", checks = mix, ok = mix.Values.All(x => x) });
 
 var act = await Activation.ActivateAsync(args[0], args[1], "headless-check");

@@ -38,10 +38,12 @@ def valid_public_key(key: str) -> bool:
 
 
 class WireGuardManager:
-    def __init__(self, interface: str, subnet: str, port: int, endpoint: str, data_dir: str, enabled: bool):
+    def __init__(self, interface: str, subnet: str, port: int, endpoint: str, data_dir: str, enabled: bool,
+                 server_ip: str | None = None):
         self.interface = interface
         self.net = ipaddress.ip_network(subnet)
-        self.server_ip = str(next(self.net.hosts()))
+        self.server_ip = server_ip or str(next(self.net.hosts()))
+        self.cluster_peers = None     # callable -> [{public_key, endpoint, hub_ip}] of the other servers
         self.port = port
         self.endpoint = endpoint
         self.enabled = enabled and shutil.which("wg") is not None
@@ -93,6 +95,16 @@ class WireGuardManager:
             return
         self._run("wg", "set", self.interface, "peer", pubkey, "allowed-ips", f"{ip}/32")
 
+    def add_node_peer(self, pubkey: str, mesh_ip: str, endpoint: str) -> None:
+        """Another KeyUp server: reachable at its hub address through its own WireGuard endpoint."""
+        if not self.enabled:
+            return
+        args = ["wg", "set", self.interface, "peer", pubkey, "allowed-ips", f"{mesh_ip}/32",
+                "persistent-keepalive", "15"]
+        if endpoint:
+            args += ["endpoint", endpoint]
+        self._run(*args)
+
     def remove_peer(self, pubkey: str) -> None:
         if not self.enabled:
             return
@@ -101,8 +113,8 @@ class WireGuardManager:
     def allocate_ip(self, used: set[str]) -> str:
         for host in self.net.hosts():
             h = str(host)
-            if h == self.server_ip or h in used:
-                continue
+            if h == self.server_ip or h in used or h == "10.77.0.1" or h.startswith("10.77.255."):
+                continue    # hub addresses of cluster servers
             return h
         raise RuntimeError("WireGuard subnet exhausted")
 
@@ -123,7 +135,7 @@ class WireGuardManager:
         return out
 
     def client_config(self, ip: str) -> dict:
-        return {
+        cfg = {
             "address": f"{ip}/32",
             "server_public_key": self.public_key,
             "endpoint": self.endpoint,
@@ -131,3 +143,12 @@ class WireGuardManager:
             "server_ip": self.server_ip,
             "persistent_keepalive": 15,
         }
+        if self.cluster_peers is not None:
+            # every server of the cluster, so the client can move to any of them
+            cfg["peers"] = [{"public_key": self.public_key, "endpoint": self.endpoint, "allowed_ips": f"{self.server_ip}/32",
+                             "server_ip": self.server_ip}]
+            for n in self.cluster_peers():
+                if n.get("wg_public_key") and n.get("wg_endpoint"):
+                    cfg["peers"].append({"public_key": n["wg_public_key"], "endpoint": n["wg_endpoint"],
+                                         "allowed_ips": f"{n['hub_ip']}/32", "server_ip": n["hub_ip"]})
+        return cfg

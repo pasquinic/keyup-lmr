@@ -8,7 +8,10 @@
 		X-Content-Type-Options nosniff
 		X-Frame-Options DENY
 	}
-	# The edge control websocket is only served inside the WireGuard tunnel
+	# The edge control websocket and the cluster mesh are only served inside the WireGuard tunnel
+	# (/api/cluster/join stays public: a new server joins with its one-time token before it has a tunnel)
 	@edgews path /edge/ws
 	respond @edgews 403
+	@mesh path /cluster/*
+	respond @mesh 403
 }

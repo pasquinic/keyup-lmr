@@ -602,6 +602,71 @@ pages.network = async el => {
   };
 };
 
+let clusterTimer = null;
+pages.cluster = async el => {
+  const draw = async () => {
+    if (!location.hash.startsWith("#/cluster")) { clearInterval(clusterTimer); return; }
+    const c = await api("/cluster/status");
+    if (!c.enabled) {
+      el.innerHTML = `<div class="card"><h3>Clustering is off</h3><p class="muted">This is a single KeyUp server. To run several
+        servers active-active (each takes its own edges, phones and consoles; voice and data are simulcast to all; the
+        database fails over automatically), set <code>CLUSTER_ENABLED=true</code> in <code>.env</code> on this server and restart it,
+        then add the others from this page. See <code>docs/cluster.md</code>.</p></div>`;
+      return;
+    }
+    const w = c.db_writer || {};
+    const dbRole = n => !n.pg ? "" : n.pg.ok === false ? pill("db down", "denied")
+      : n.index === c.primary ? (n.fenced ? pill("primary · read-only", "warn") : pill("primary", "yes"))
+      : n.role === "witness" ? pill("witness", "mode") : n.pg.recovery ? pill("replica", "mode") : pill("?", "warn");
+    el.innerHTML = `
+    <div class="grid kpis">${kpi(c.nodes.filter(n => n.up).length + " / " + c.nodes.length, "Servers up")}
+      ${kpi("node " + c.primary, "Primary database")}${kpi(c.epoch, "Epoch")}
+      ${kpi(c.quorum ? "yes" : "NO", "Majority")}${kpi(w.backlog || 0, "Writes waiting")}</div>
+    ${!c.writable ? `<div class="card warnlist" style="margin-top:12px">The primary database is not writable from here right now
+       (failover or no majority). Calls keep working; call records wait in the write queue and are saved when it returns.</div>` : ""}
+    <div class="card" style="margin-top:16px"><h3>Servers</h3><div class="tablewrap"><table><thead><tr><th>#</th><th>Server</th>
+      <th>Link</th><th>Database</th><th>Sites</th><th>Phones / consoles</th><th>Calls</th><th>Address</th><th></th></tr></thead><tbody>
+      ${c.nodes.map(n => `<tr><td>${esc(n.index)}</td><td><b>${esc(n.name)}</b>${n.self ? ' <span class="muted">(this one)</span>' : ""}
+          ${n.role === "witness" ? pill("witness", "mode") : ""}${n.draining ? pill("draining", "warn") : ""}</td>
+        <td>${n.self ? "—" : n.up ? pill("up", "online") + ` <span class="muted">${esc(n.rtt_ms)} ms</span>` : pill("down", "denied")}</td>
+        <td>${dbRole(n)} <span class="muted">${esc(n.pg?.lsn || "")}</span></td>
+        <td>${esc(n.load?.sites ?? "—")}</td><td>${esc(n.load?.legs ?? "—")}</td><td>${esc(n.load?.calls ?? "—")}</td>
+        <td class="muted">${esc(n.mesh_host)} · ${esc(n.public_url || "")}</td>
+        <td>${n.role !== "witness" ? `<button class="btn sm" data-drain="${n.index}" data-on="${n.draining ? 0 : 1}">${n.draining ? "Undrain" : "Drain"}</button>` : ""}
+          ${!n.self && n.index !== c.primary ? `<button class="btn sm danger" data-remove="${n.index}">Remove</button>` : ""}</td></tr>`).join("")}
+    </tbody></table></div></div>
+    <div class="grid two" style="margin-top:16px">
+      <div class="card"><h3>Add a server</h3>
+        <p class="muted">Creates a one-time token (24 h). Put the lines it shows into the new server's <code>.env</code>, start it, and it
+        copies the database and joins. With only two sites, add a small <b>witness</b> at a third place so either site can take over.</p>
+        <div class="toolbar"><button class="btn" id="addFull">Add server</button><button class="btn" id="addWitness">Add witness</button></div>
+        <div id="joinOut"></div></div>
+      <div class="card"><h3>Recent cluster events</h3>
+        ${(c.events || []).slice().reverse().map(e => `<div><span class="muted">${new Date(e.ts * 1000).toLocaleTimeString()}</span> ${esc(e.text)}</div>`).join("") || '<span class="muted">none</span>'}
+        <p class="muted" style="margin-top:8px">Elections ${esc(c.stats.elections)} · promotions ${esc(c.stats.promotions)} ·
+          voice frames sent ${esc(c.stats.voice_tx)} / received ${esc(c.stats.voice_rx)} · database writes ${esc(w.written || 0)}, retries ${esc(w.retries || 0)}</p></div>
+    </div>`;
+    const join = async role => {
+      const t = await api("/cluster/join-token", {method: "POST", body: {role}});
+      $("#joinOut").innerHTML = `<p>Add to the new server's <code>.env</code>:</p><div class="code">${esc(t.env)}</div>`;
+      clearInterval(clusterTimer);
+    };
+    $("#addFull", el).onclick = () => join("full");
+    $("#addWitness", el).onclick = () => join("witness");
+    el.querySelectorAll("[data-drain]").forEach(b => b.onclick = async () => {
+      await api(`/cluster/nodes/${b.dataset.drain}/drain`, {method: "POST", body: {on: b.dataset.on === "1"}});
+      toast(b.dataset.on === "1" ? "Draining: its clients move to the other servers" : "Taking clients again"); draw();
+    });
+    el.querySelectorAll("[data-remove]").forEach(b => b.onclick = async () => {
+      if (!confirm(`Remove server ${b.dataset.remove} from the cluster for good? Switch it off first.`)) return;
+      await api(`/cluster/nodes/${b.dataset.remove}`, {method: "DELETE"}); toast("Server removed"); draw();
+    });
+  };
+  await draw();
+  clearInterval(clusterTimer);
+  clusterTimer = setInterval(() => draw().catch(() => {}), 3000);
+};
+
 pages.calls = async el => {
   const q = new URLSearchParams(location.hash.split("?")[1] || "");
   const filt = new URLSearchParams();

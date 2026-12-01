@@ -85,17 +85,18 @@ def write_wireguard(cfg: dict, state: State) -> None:
         log.info("WireGuard disabled in config (lab mode)")
         return
     w = state.get("wireguard")
-    conf = (
-        "# managed by lmr-edge -- do not edit\n"
-        "[Interface]\n"
-        f"PrivateKey = {state.get('wg_private_key')}\n"
-        f"Address = {w['address']}\n\n"
-        "[Peer]\n"
-        f"PublicKey = {w['server_public_key']}\n"
-        f"Endpoint = {w['endpoint']}\n"
-        f"AllowedIPs = {w['allowed_ips']}\n"
-        f"PersistentKeepalive = {w.get('persistent_keepalive', 15)}\n"
-    )
+    peers = w.get("peers") or [{"public_key": w["server_public_key"], "endpoint": w["endpoint"],
+                                "allowed_ips": w["allowed_ips"]}]     # a cluster: one peer per server
+    conf = ("# managed by lmr-edge -- do not edit\n"
+            "[Interface]\n"
+            f"PrivateKey = {state.get('wg_private_key')}\n"
+            f"Address = {w['address']}\n")
+    for p in peers:
+        conf += ("\n[Peer]\n"
+                 f"PublicKey = {p['public_key']}\n"
+                 f"Endpoint = {p['endpoint']}\n"
+                 f"AllowedIPs = {p['allowed_ips']}\n"
+                 f"PersistentKeepalive = {w.get('persistent_keepalive', 15)}\n")
     iface = wgc["interface"]
     path = os.path.join(wgc["config_dir"], f"{iface}.conf")
     old = open(path).read() if os.path.exists(path) else ""

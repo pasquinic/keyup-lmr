@@ -26,6 +26,8 @@ public sealed class Profile
     public Dictionary<int, Talkgroup> Talkgroups { get; init; } = new();
     public List<Patch> Patches { get; init; } = new();
     public Dictionary<int, (int Src, string Alias)> Emergencies { get; init; } = new();
+    /// <summary>Clustered KeyUp: every server this console may use.</summary>
+    public List<ServerEntry> Servers { get; init; } = new();
 }
 
 public sealed record CallInfo(long CallId, int Tg, int CallTg, int Src, string Alias, bool Emergency, string From);
@@ -58,23 +60,32 @@ public sealed class ConsoleClient : IAsyncDisposable
     public event Action<int, int, string, bool>? Emergency;          // tg, src, alias, on
     public event Action<int, bool, bool, string>? InhibitResult;     // unit, on, ok, reason
     public event Action<bool, string>? PatchResult;                  // ok, reason
+    public event Action<int>? Redirected;                             // cluster: move to this server
     public event Action<string>? AuthFailed;
     public event Action<string>? Disconnected;
 
     /// <summary>Connect and authenticate. Returns null on success, else the server's reason.</summary>
+    /// <summary>Clustered KeyUp: the server a "redirect" answer named (ConnectAsync returned "redirect").</summary>
+    public int RedirectTo { get; private set; }
+
     public async Task<string?> ConnectAsync(string url, string token, string transport, string machine,
-                                            TimeSpan timeout, CancellationToken ct = default)
+                                            TimeSpan timeout, CancellationToken ct = default, bool redirected = false)
     {
         Transport = transport;
         ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(10);
         using var tcs = CancellationTokenSource.CreateLinkedTokenSource(ct);
         tcs.CancelAfter(timeout);
         await ws.ConnectAsync(new Uri(url), tcs.Token);
-        await SendJsonAsync(new { t = "auth", token, app = "keyup-console/1.0", machine, transport });
+        await SendJsonAsync(new { t = "auth", token, app = "keyup-console/1.0", machine, transport, redirected });
         var first = await ReceiveTextAsync(tcs.Token);
         using var doc = JsonDocument.Parse(first ?? "{}");
         var root = doc.RootElement;
         var kind = Str(root, "t");
+        if (kind == "redirect")
+        {
+            RedirectTo = root.TryGetProperty("server", out var to) ? Int(to, "index") : 0;
+            return "redirect";
+        }
         if (kind != "auth_ok")
             return Str(root, "reason") ?? "refused";
         Profile = ParseProfile(root);
@@ -199,6 +210,9 @@ public sealed class ConsoleClient : IAsyncDisposable
             case "inhibit_result":
                 InhibitResult?.Invoke(Int(m, "unit"), Bool(m, "on"), Bool(m, "ok"), Str(m, "reason") ?? ""); break;
             case "patch_result": PatchResult?.Invoke(Bool(m, "ok"), Str(m, "reason") ?? ""); break;
+            case "redirect":
+                Redirected?.Invoke(m.TryGetProperty("server", out var to) ? Int(to, "index") : 0);
+                break;
             case "auth_fail": AuthFailed?.Invoke(Str(m, "reason") ?? "refused"); break;
         }
     }
@@ -230,6 +244,14 @@ public sealed class ConsoleClient : IAsyncDisposable
                 if (members.Length < 2) members = new[] { Int(x, "tg_a"), Int(x, "tg_b") }.Where(t => t != 0).Distinct().ToArray();
                 p.Patches.Add(new Patch(Int(x, "id"), Str(x, "name") ?? "", members, Bool(x, "enabled", true)));
             }
+        if (m.TryGetProperty("servers", out var sv) && sv.ValueKind == JsonValueKind.Array)
+            foreach (var x in sv.EnumerateArray())
+                p.Servers.Add(new ServerEntry
+                {
+                    Index = Int(x, "index"), Name = Str(x, "name") ?? "", TunnelUrl = Str(x, "tunnel_url") ?? "",
+                    PublicUrl = Str(x, "public_url") ?? "", WgPublicKey = Str(x, "wg_public_key") ?? "",
+                    WgEndpoint = Str(x, "wg_endpoint") ?? "", HubIp = Str(x, "hub_ip") ?? "",
+                });
         if (m.TryGetProperty("emergencies", out var em) && em.ValueKind == JsonValueKind.Object)
             foreach (var e in em.EnumerateObject())
                 if (int.TryParse(e.Name, out var tg))

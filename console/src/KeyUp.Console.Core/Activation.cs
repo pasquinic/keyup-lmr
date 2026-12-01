@@ -14,9 +14,22 @@ public sealed class TunnelSpec
     [JsonPropertyName("endpoint")] public string Endpoint { get; set; } = "";           // host:port
     [JsonPropertyName("allowed_ips")] public string AllowedIps { get; set; } = "";      // 10.77.0.1/32
     [JsonPropertyName("persistent_keepalive")] public int PersistentKeepalive { get; set; } = 15;
+    /// <summary>Clustered KeyUp: one peer per server (the fields above describe the first one).</summary>
+    [JsonPropertyName("peers")] public List<TunnelPeer> Peers { get; set; } = new();
 
     public bool IsComplete => PrivateKey.Length > 0 && Address.Length > 0 && ServerPublicKey.Length > 0 && Endpoint.Length > 0;
     public string ServerIp => AllowedIps.Split('/')[0];
+
+    /// <summary>Every server this tunnel reaches.</summary>
+    public List<TunnelPeer> AllPeers() => Peers.Count > 0 ? Peers
+        : new() { new TunnelPeer { PublicKey = ServerPublicKey, Endpoint = Endpoint, AllowedIps = AllowedIps } };
+}
+
+public sealed class TunnelPeer
+{
+    [JsonPropertyName("public_key")] public string PublicKey { get; set; } = "";
+    [JsonPropertyName("endpoint")] public string Endpoint { get; set; } = "";
+    [JsonPropertyName("allowed_ips")] public string AllowedIps { get; set; } = "";
 }
 
 public sealed class ActivationResult

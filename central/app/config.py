@@ -48,5 +48,19 @@ class Settings:
     rtp_port_min: int = int(os.getenv("RTP_PORT_MIN", "40000"))
     rtp_port_max: int = int(os.getenv("RTP_PORT_MAX", "40999"))
 
+    # Active-active cluster (docs/cluster.md). Off by default: one server, as before.
+    cluster_enabled: bool = _bool("CLUSTER_ENABLED", False)
+    cluster_role: str = os.getenv("CLUSTER_ROLE", "full")          # full | witness (votes only)
+    node_name: str = os.getenv("NODE_NAME", "") or os.uname().nodename
+    # how other servers reach this one inside the mesh (default: this node's WireGuard hub address)
+    node_mesh_host: str = os.getenv("NODE_MESH_HOST", "")
+    node_public_url: str = os.getenv("NODE_PUBLIC_URL", "")            # default PUBLIC_URL
+    node_wg_endpoint: str = os.getenv("NODE_WG_ENDPOINT", "")          # default WG_ENDPOINT
+    cluster_join_url: str = os.getenv("CLUSTER_JOIN_URL", "")          # join an existing cluster
+    cluster_join_token: str = os.getenv("CLUSTER_JOIN_TOKEN", "")
+    pg_port: int = int(os.getenv("PG_PORT", "5432"))
+    pg_control_dir: str = os.getenv("PG_CONTROL_DIR", "")              # shared with the db container
+    failover_after_s: float = float(os.getenv("CLUSTER_FAILOVER_AFTER_S", "8"))
+
 
 settings = Settings()

@@ -54,7 +54,8 @@ class Shipper:
 
     def load(self) -> dict:
         from .call_controller import get_system_settings
-        with session_scope() as db:
+        from ..db import read_scope
+        with read_scope() as db:
             s = get_system_settings(db)
         self.cfg = {k[len("recording_ship_"):]: v for k, v in s.items() if k.startswith("recording_ship_")}
         self.cfg["system_name"] = s.get("system_name", "KeyUp")
@@ -187,7 +188,9 @@ class Shipper:
                     with session_scope() as db:
                         q = db.query(CallRecord).filter(CallRecord.recording != "",
                                                         (CallRecord.ship_status == "queued") |
-                                                        CallRecord.ship_status.like("retry:%"))
+                                                        CallRecord.ship_status.like("retry:%"),
+                                                        # in a cluster each server ships the calls it owns
+                                                        CallRecord.node_index == self.recorder.ctl.node_index)
                         rec = next((r for r in q.order_by(CallRecord.id).limit(50)
                                     if self.next_try.get(r.id, 0) <= loop.time()), None)
                         if rec is None:

@@ -91,6 +91,10 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       if (cancelled) return;
       const eng = engine.current;
       const c = new PocClient(creds, eng, Platform.OS);
+      c.onServers = (servers) => {
+        // remember the cluster's servers, so the phone can reach another one after a restart
+        void SecureStore.setItemAsync(CREDS_KEY, JSON.stringify({ ...creds, servers }));
+      };
       eng.onInterrupted = () => c.pttUp(); // phone call etc. releases PTT
       clientRef.current = c;
       setClient(c);

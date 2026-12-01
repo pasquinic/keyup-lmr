@@ -49,31 +49,44 @@ public static class WireGuardNt
     private const ushort AF_INET = 2;
 
     public static byte[] BuildConfig(byte[] privateKey, byte[] peerPublicKey, IPEndPoint endpoint, ushort keepalive,
-                                     IEnumerable<(IPAddress Address, byte Cidr)> allowed)
+                                     IEnumerable<(IPAddress Address, byte Cidr)> allowed) =>
+        BuildConfig(privateKey, new[] { (peerPublicKey, endpoint, keepalive, allowed.ToList()) });
+
+    /// <summary>Interface + several peers, each followed by its allowed IPs (all 8-byte aligned).</summary>
+    public static byte[] BuildConfig(byte[] privateKey,
+        IEnumerable<(byte[] PublicKey, IPEndPoint Endpoint, ushort Keepalive, List<(IPAddress Address, byte Cidr)> Allowed)> peers)
     {
-        if (privateKey.Length != 32 || peerPublicKey.Length != 32) throw new ArgumentException("WireGuard keys are 32 bytes");
-        if (endpoint.AddressFamily != AddressFamily.InterNetwork) throw new ArgumentException("IPv4 endpoint required");
-        var ips = allowed.ToList();
-        var buf = new byte[InterfaceSize + PeerSize + AllowedIpSize * ips.Count];
+        if (privateKey.Length != 32) throw new ArgumentException("WireGuard keys are 32 bytes");
+        var list = peers.ToList();
+        int size = InterfaceSize + list.Sum(p => PeerSize + AllowedIpSize * p.Allowed.Count);
+        var buf = new byte[size];
         var s = buf.AsSpan();
         BinaryPrimitives.WriteUInt32LittleEndian(s[0..], IfHasPrivateKey | IfReplacePeers);
         privateKey.CopyTo(s[6..]);
-        BinaryPrimitives.WriteUInt32LittleEndian(s[72..], 1);
-        var p = s[InterfaceSize..];
-        BinaryPrimitives.WriteUInt32LittleEndian(p[0..], PeerHasPublicKey | PeerHasEndpoint | PeerHasKeepalive | PeerReplaceAllowed);
-        peerPublicKey.CopyTo(p[8..]);
-        BinaryPrimitives.WriteUInt16LittleEndian(p[72..], keepalive);
-        // SOCKADDR_IN: family (host order), port (network order), address
-        BinaryPrimitives.WriteUInt16LittleEndian(p[76..], AF_INET);
-        BinaryPrimitives.WriteUInt16BigEndian(p[78..], (ushort)endpoint.Port);
-        endpoint.Address.GetAddressBytes().CopyTo(p[80..]);
-        BinaryPrimitives.WriteUInt32LittleEndian(p[128..], (uint)ips.Count);
-        for (int i = 0; i < ips.Count; i++)
+        BinaryPrimitives.WriteUInt32LittleEndian(s[72..], (uint)list.Count);
+        int off = InterfaceSize;
+        foreach (var (pub, endpoint, keepalive, ips) in list)
         {
-            var a = s[(InterfaceSize + PeerSize + AllowedIpSize * i)..];
-            ips[i].Address.GetAddressBytes().CopyTo(a[0..]);
-            BinaryPrimitives.WriteUInt16LittleEndian(a[16..], AF_INET);
-            a[18] = ips[i].Cidr;
+            if (pub.Length != 32) throw new ArgumentException("WireGuard keys are 32 bytes");
+            if (endpoint.AddressFamily != AddressFamily.InterNetwork) throw new ArgumentException("IPv4 endpoint required");
+            var p = s[off..];
+            BinaryPrimitives.WriteUInt32LittleEndian(p[0..], PeerHasPublicKey | PeerHasEndpoint | PeerHasKeepalive | PeerReplaceAllowed);
+            pub.CopyTo(p[8..]);
+            BinaryPrimitives.WriteUInt16LittleEndian(p[72..], keepalive);
+            // SOCKADDR_IN: family (host order), port (network order), address
+            BinaryPrimitives.WriteUInt16LittleEndian(p[76..], AF_INET);
+            BinaryPrimitives.WriteUInt16BigEndian(p[78..], (ushort)endpoint.Port);
+            endpoint.Address.GetAddressBytes().CopyTo(p[80..]);
+            BinaryPrimitives.WriteUInt32LittleEndian(p[128..], (uint)ips.Count);
+            off += PeerSize;
+            foreach (var (addr, cidr) in ips)
+            {
+                var a = s[off..];
+                addr.GetAddressBytes().CopyTo(a[0..]);
+                BinaryPrimitives.WriteUInt16LittleEndian(a[16..], AF_INET);
+                a[18] = cidr;
+                off += AllowedIpSize;
+            }
         }
         return buf;
     }
@@ -117,9 +130,10 @@ public sealed class WireGuardTunnel : IDisposable
     }
 
     public static byte[] BuildConfig(TunnelSpec spec) =>
-        WireGuardNt.BuildConfig(Convert.FromBase64String(spec.PrivateKey), Convert.FromBase64String(spec.ServerPublicKey),
-            ResolveEndpoint(spec.Endpoint), (ushort)spec.PersistentKeepalive,
-            spec.AllowedIps.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(ParseCidr));
+        WireGuardNt.BuildConfig(Convert.FromBase64String(spec.PrivateKey), spec.AllPeers()
+            .Where(p => p.PublicKey.Length > 0 && p.Endpoint.Length > 0)
+            .Select(p => (Convert.FromBase64String(p.PublicKey), ResolveEndpoint(p.Endpoint), (ushort)spec.PersistentKeepalive,
+                          p.AllowedIps.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(ParseCidr).ToList())));
 
     /// <summary>Create (or reuse) the adapter, configure it, give it its address and route, bring it up.</summary>
     public void Up(TunnelSpec spec)
@@ -140,7 +154,7 @@ public sealed class WireGuardTunnel : IDisposable
             throw new InvalidOperationException($"could not bring the WireGuard adapter up (error {Marshal.GetLastWin32Error()})");
         var (addr, _) = ParseCidr(spec.Address);
         Netsh($"interface ipv4 set address name=\"{AdapterName}\" static {addr} 255.255.255.255");
-        foreach (var allowed in spec.AllowedIps.Split(',', StringSplitOptions.RemoveEmptyEntries))
+        foreach (var allowed in spec.AllPeers().SelectMany(p => p.AllowedIps.Split(',', StringSplitOptions.RemoveEmptyEntries)))
         {
             var (net, cidr) = ParseCidr(allowed);
             Netsh($"interface ipv4 add route {net}/{cidr} \"{AdapterName}\" store=active", ignoreErrors: true);

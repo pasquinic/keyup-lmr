@@ -79,6 +79,18 @@ All code in this repository is KeyUp's own. DVMProject's published documentation
 - Optional DVSI USB-3000 / ThumbDV for native IMBE / AMBE+2 on the network.
 - **Site trunking** when central is unreachable: local repeat, data messages and alert tones to radios, and upload of the local call log on recovery.
 
+**Active-active cluster** (`docs/cluster.md`)
+- Run several KeyUp servers at once, at one site or across sites, and add more at any time.
+- Each server takes its own edges, phones and consoles. Voice and data are simulcast to every server.
+- Clients get the list of servers, move to another within seconds if theirs fails, and are balanced
+  across servers. Draining a server for maintenance moves its clients to the others.
+- Each server has its own PostgreSQL: one primary and streaming replicas.
+  - **Automatic failover:** majority vote, with an epoch number.
+  - **Fencing:** a primary that loses the majority makes its database read-only.
+  - **Rejoining:** an old primary comes back as a replica via `pg_rewind`.
+  - **Witness:** a server that only votes, for two-site setups.
+- The server where a call starts records it and copies the file to the other servers.
+
 **SIP interconnect** through Asterisk (ARI + external media): inbound by extension, outbound and permanent patches.
 
 ## System rules and network tools
@@ -172,6 +184,7 @@ python3 tests/lab_e2e.py                        # central + 2 simulated sites, f
 python3 tests/lab_rules_e2e.py                  # patches, site limits, parrot, affiliated-only, restricted, CW ID
 python3 tests/lab_features_e2e.py               # zones, PoC, recording + SIP/SIPREC/HTTPS shipping, dispatch console
 python3 tests/lab_packet_e2e.py                 # DFSI, IP Site Connect and Capacity Plus against simulators
+sudo python3 tests/lab_cluster_e2e.py           # 3 servers with real PostgreSQL: simulcast, contention, failover
 ```
 
 The labs use simulators in `tools/`: a pty AMBE-3000 stand-in, DFSI and IPSC stations, a SIP recorder, and PoC and console clients. `lab_features_e2e.py` also runs the console's C# core against the server when the .NET SDK is installed. All of these run in CI.

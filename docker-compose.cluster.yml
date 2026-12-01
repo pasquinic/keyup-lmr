@@ -1,0 +1,33 @@
+# KeyUp active-active cluster (docs/cluster.md). Use on every clustered server together with the
+# main file, e.g. in .env:   COMPOSE_FILE=docker-compose.yml:docker-compose.cluster.yml
+#
+# The database runs under the KeyUp supervisor (deploy/pg/keyup-pg.sh): primary or streaming replica,
+# as this server's KeyUp decides, and reachable by the other servers inside the WireGuard mesh.
+# Needs Docker Compose v2.24 or newer (for !reset).
+services:
+  db:
+    network_mode: host
+    ports: !reset []
+    entrypoint: ["/bin/sh", "/keyup-pg.sh"]
+    command: []
+    environment:
+      PGDATA: /var/lib/postgresql/data
+      PGPORT: ${PG_PORT:-5432}
+      KEYUP_PG_CONTROL: /control
+      KEYUP_MESH_NET: ${WG_SUBNET:-10.77.0.0/16}
+    volumes:
+      - ./deploy/pg/keyup-pg.sh:/keyup-pg.sh:ro
+      - ./data/pgctl:/control
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p ${PG_PORT:-5432}"]
+      interval: 5s
+      retries: 1000
+
+  central:
+    environment:
+      CLUSTER_ENABLED: "true"
+      PG_CONTROL_DIR: /data/pgctl
+      PG_PORT: ${PG_PORT:-5432}
+      DATABASE_URL: postgresql+psycopg://lmr:${POSTGRES_PASSWORD}@127.0.0.1:${PG_PORT:-5432}/lmr
+    # the database waits for central to say whether it is primary or replica, so central starts first
+    depends_on: !reset []

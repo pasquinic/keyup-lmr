@@ -10,6 +10,7 @@ class AppState:
     poc = None         # PocGateway
     dispatch = None    # DispatchGateway
     recorder = None    # Recorder
+    cluster = None     # Cluster (services/cluster.py)
     started = 0.0
 
 

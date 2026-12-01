@@ -1,20 +1,70 @@
 from __future__ import annotations
 
+import logging
 import os
+import queue
+import threading
+import time
 from contextlib import contextmanager
+from typing import Callable
 
 from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DBAPIError, InternalError, OperationalError
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from .config import settings
 
-if settings.database_url.startswith("sqlite"):
-    os.makedirs(settings.data_dir, exist_ok=True)
-    engine = create_engine(settings.database_url, connect_args={"check_same_thread": False})
-else:
-    engine = create_engine(settings.database_url, pool_pre_ping=True, pool_size=10)
+log = logging.getLogger("db")
 
-SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+
+def _make_engine(url: str):
+    if url.startswith("sqlite"):
+        os.makedirs(settings.data_dir, exist_ok=True)
+        return create_engine(url, connect_args={"check_same_thread": False})
+    return create_engine(url, pool_pre_ping=True, pool_size=10, pool_recycle=300,
+                         connect_args={"connect_timeout": 3})
+
+
+# The local database: the whole database on a single server; this server's replica in a cluster.
+engine = _make_engine(settings.database_url)
+LocalSession = sessionmaker(bind=engine, expire_on_commit=False)
+
+# Where writes go. Single server: the same database. Cluster: the current primary, which can be on
+# another server and changes on failover (set_primary).
+_primary = {"url": settings.database_url, "engine": engine, "maker": LocalSession, "healthy": True}
+_primary_lock = threading.Lock()
+
+
+def SessionLocal():
+    """A session on the primary database (reads + writes). Kept under its old name."""
+    return _primary["maker"]()
+
+
+def set_primary(host: str | None, port: int | None = None) -> None:
+    """Point writes at the primary database on `host` (None: this server's own database)."""
+    url = settings.database_url
+    if host and not url.startswith("sqlite"):
+        u = make_url(url).set(host=host, port=port or settings.pg_port)
+        url = u.render_as_string(hide_password=False)
+    with _primary_lock:
+        if url == _primary["url"]:
+            return
+        old = _primary["engine"]
+        eng = engine if url == settings.database_url else _make_engine(url)
+        _primary.update(url=url, engine=eng, maker=sessionmaker(bind=eng, expire_on_commit=False))
+    if old is not engine:
+        old.dispose()
+    log.info("database writes now go to %s", make_url(url).render_as_string(hide_password=True))
+
+
+def primary_engine():
+    return _primary["engine"]
+
+
+def set_primary_healthy(ok: bool) -> None:
+    """The cluster's view of whether the primary database is reachable (see fresh_scope)."""
+    _primary["healthy"] = bool(ok)
 
 
 class Base(DeclarativeBase):
@@ -31,6 +81,7 @@ def get_db():
 
 @contextmanager
 def session_scope():
+    """Read and write on the primary database."""
     db = SessionLocal()
     try:
         yield db
@@ -40,6 +91,101 @@ def session_scope():
         raise
     finally:
         db.close()
+
+
+@contextmanager
+def read_scope():
+    """Read from the local database: fast, and still there while the primary fails over.
+    In a cluster it can lag the primary by a moment; never write through it."""
+    db = LocalSession()
+    try:
+        yield db
+    finally:
+        db.rollback()
+        db.close()
+
+
+@contextmanager
+def fresh_scope():
+    """Read the latest data: from the primary while it is reachable, else from the local database
+    (so a failover never stalls the server waiting on connection timeouts). Read-only use."""
+    if _primary["healthy"]:
+        with session_scope() as db:
+            yield db
+    else:
+        with read_scope() as db:
+            yield db
+
+
+def retryable(e: Exception) -> bool:
+    """A database error that a retry can fix: no connection, failover in progress, read-only (fenced)."""
+    if isinstance(e, (OperationalError, InternalError)):
+        return True
+    return isinstance(e, DBAPIError) and bool(e.connection_invalidated)
+
+
+class DbWriter:
+    """Writes that must not hold up voice (call records, last-seen, site status).
+
+    Each write is a function of a session, run in order on a background thread against the primary
+    database. If the primary is unreachable (failover, network) the write is retried until it lands,
+    so nothing is lost while the cluster recovers; the queue is bounded (oldest writes dropped first).
+    """
+
+    def __init__(self, maxsize: int = 100_000):
+        self.q: queue.Queue = queue.Queue()
+        self.maxsize = maxsize
+        self.stats = {"written": 0, "retries": 0, "dropped": 0, "failed": 0}
+        self.idle = threading.Event()
+        self.idle.set()
+        self._t = threading.Thread(target=self._run, name="db-writer", daemon=True)
+        self._t.start()
+
+    def submit(self, fn: Callable, what: str = "") -> None:
+        if self.q.qsize() >= self.maxsize:
+            try:
+                self.q.get_nowait()
+                self.stats["dropped"] += 1
+            except queue.Empty:
+                pass
+        self.idle.clear()
+        self.q.put((fn, what))
+
+    @property
+    def backlog(self) -> int:
+        return self.q.qsize()
+
+    def _run(self) -> None:
+        while True:
+            fn, what = self.q.get()
+            delay = 0.2
+            while True:
+                try:
+                    with session_scope() as db:
+                        fn(db)
+                    self.stats["written"] += 1
+                    break
+                except Exception as e:
+                    if retryable(e):
+                        self.stats["retries"] += 1
+                        if delay >= 1.6:
+                            log.warning("database write %s waiting for the primary: %s", what or "",
+                                        str(e).splitlines()[0][:160])
+                        time.sleep(delay)
+                        delay = min(delay * 2, 5.0)
+                        continue
+                    self.stats["failed"] += 1
+                    log.error("database write %s failed: %s", what or "", e)
+                    break
+            if self.q.empty():
+                self.idle.set()
+
+    def flush(self, timeout: float = 10.0) -> bool:
+        """Wait until every queued write is done (tests, shutdown)."""
+        return self.idle.wait(timeout)
+
+
+writer = DbWriter()
 
 
 def upgrade_schema(log=None) -> list[str]:

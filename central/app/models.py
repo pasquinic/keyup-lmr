@@ -347,12 +347,43 @@ class CallRecord(DictMixin, Base):
     recording_note: Mapped[str] = mapped_column(String(128), default="")  # e.g. why there is no audio
     ship_status: Mapped[str] = mapped_column(String(160), default="")     # ""|queued|sent|retry:N|failed:<why>
     shipped_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
+    uid: Mapped[str] = mapped_column(String(40), default="", index=True)     # set by the server that logged it
+    node_index: Mapped[int] = mapped_column(Integer, default=0)              # cluster server that owns the call
 
     def to_dict(self):
         d = super().to_dict()
         d["dest_sites"] = json.loads(self.dest_sites or "[]")
         d["talkers"] = json.loads(self.talkers or "[]")
         return d
+
+
+class ClusterNode(DictMixin, Base):
+    """A KeyUp server in an active-active cluster (docs/cluster.md)."""
+    __tablename__ = "cluster_nodes"
+    index: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)   # 1..120
+    name: Mapped[str] = mapped_column(String(64))
+    role: Mapped[str] = mapped_column(String(16), default="full")      # full | witness
+    voter: Mapped[bool] = mapped_column(Boolean, default=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)        # false: removed from the cluster
+    draining: Mapped[bool] = mapped_column(Boolean, default=False)      # move clients away, take no new ones
+    mesh_host: Mapped[str] = mapped_column(String(128), default="")     # address inside the mesh
+    http_port: Mapped[int] = mapped_column(Integer, default=8080)
+    voice_port: Mapped[int] = mapped_column(Integer, default=50000)
+    pg_port: Mapped[int] = mapped_column(Integer, default=5432)
+    public_url: Mapped[str] = mapped_column(String(256), default="")    # what phones / consoles use
+    wg_public_key: Mapped[str] = mapped_column(String(64), default="")
+    wg_endpoint: Mapped[str] = mapped_column(String(160), default="")   # public host:port of its WireGuard
+    joined_at: Mapped[dt.datetime] = mapped_column(DateTime, default=now)
+
+
+class ClusterJoinToken(DictMixin, Base):
+    __tablename__ = "cluster_join_tokens"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(128))
+    role: Mapped[str] = mapped_column(String(16), default="full")
+    expires_at: Mapped[dt.datetime] = mapped_column(DateTime)
+    used: Mapped[bool] = mapped_column(Boolean, default=False)
+    note: Mapped[str] = mapped_column(String(128), default="")
 
 
 class SystemSetting(Base):

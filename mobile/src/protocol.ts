@@ -47,10 +47,13 @@ export interface Profile {
   scan: number[];
   scan_on: boolean;
   network: boolean;
+  /** Clustered KeyUp: every server this phone may use (public URLs), this one first. */
+  servers?: string[];
 }
 
 export type ServerMessage =
   | Profile
+  | { t: 'redirect'; url: string; servers?: string[] }
   | { t: 'auth_fail'; reason: string }
   | { t: 'inhibited'; reason: string }
   | { t: 'selected'; tg: number | null; scan: number[]; scan_on: boolean }
@@ -64,7 +67,7 @@ export type ServerMessage =
   | { t: 'pong'; ts: number; network: boolean };
 
 export type ClientMessage =
-  | { t: 'auth'; token: string; app: string; platform: string }
+  | { t: 'auth'; token: string; app: string; platform: string; redirected?: boolean }
   | { t: 'select'; tg?: number; scan?: number[]; scan_on?: boolean }
   | { t: 'ptt'; on: true; tg: number; emergency?: boolean }
   | { t: 'ptt'; on: false }

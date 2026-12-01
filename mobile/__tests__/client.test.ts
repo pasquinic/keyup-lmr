@@ -151,3 +151,23 @@ test('lost connection reconnects and restores the selected talkgroup', async () 
   assert.deepEqual(sockets[1].json().at(-1), { t: 'select', tg: 200, scan: [], scan_on: false });
   c.stop();
 });
+
+test('cluster: learns the server list, moves to the next server when one fails, follows redirects', async () => {
+  const { c, ws, sockets } = setup();
+  let saved: string[] = [];
+  c.onServers = (s) => (saved = s);
+  ws.srv({ ...PROFILE, t: 'profile', servers: ['https://lmr.example.com', 'https://ks2.example.com', 'https://ks3.example.com'] });
+  assert.deepEqual(saved, ['https://lmr.example.com', 'https://ks2.example.com', 'https://ks3.example.com']);
+  ws.close();                                           // server 1 dies
+  await new Promise((r) => setTimeout(r, 600));        // next server is tried at once, not after a backoff
+  assert.equal(sockets[1].url, 'wss://ks2.example.com/poc/ws');
+  sockets[1].open();
+  sockets[1].srv({ t: 'redirect', url: 'https://ks3.example.com' });   // load balancing / draining
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(sockets[2].url, 'wss://ks3.example.com/poc/ws');
+  sockets[2].open();
+  sockets[2].srv(PROFILE);
+  assert.equal(c.state.link, 'online');
+  assert.equal(c.server, 'https://ks3.example.com');
+  c.stop();
+});
