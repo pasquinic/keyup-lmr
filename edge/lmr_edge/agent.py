@@ -44,6 +44,10 @@ class EdgeAgent:
         self.cfg = cfg
         self.state = state
         self.redirect_to = None          # cluster: the server a redirect named
+        self.ks = cfg.get("keystone") or {}
+        self.ks_seen: dict[str, dict] = {}   # Keystone url -> {name, role, at, voice_port}
+        self.ks_site_trunking = False
+        self._ks_url = ""
         self.site_id = state.get("site_id", 0)
         self.device_id = state.get("device_id", 0)
         self.cached: dict = state.get("cached_config") or {}
@@ -274,9 +278,17 @@ class EdgeAgent:
         self.last_link_ok = time.time()
         if t == "redirect":                      # the server is draining: move to the one it names
             self._learn_servers(msg.get("servers") or [])
-            self.redirect_to = (msg.get("server") or {}).get("index")
+            tgt = msg.get("server") or {}
+            self.redirect_to = tgt.get("index") or tgt.get("name")
             if self.ws is not None:
                 await self.ws.close()
+            return
+        if t == "site_mode":                     # Keystone: the site controller runs the site on its own
+            on = msg.get("mode") == "site_trunking"
+            if on != self.ks_site_trunking:
+                self.ks_site_trunking = on
+                log.warning("site controller reports %s", "SITE TRUNKING" if on else "WIDE AREA")
+                self._task(self.notifier.enter() if on else self.notifier.exit())
             return
         if t == Msg.CONFIG:
             await self.apply_config(msg)
@@ -566,7 +578,18 @@ class EdgeAgent:
 
     def _candidates(self) -> list[dict]:
         """Servers to try, in order: the one a redirect named, the last good one, then the rest (a cluster
-        hands its server list to the edge; a single server is just itself)."""
+        hands its server list to the edge; a single server is just itself). A Keystone channel unit tries
+        the active site controller first, on whichever network interface reaches it."""
+        if self.ks.get("urls"):
+            out = []
+            for url in self.ks["urls"]:
+                seen = self.ks_seen.get(url, {})
+                fresh = time.time() - seen.get("at", 0) < 3
+                out.append({"index": seen.get("name") or url, "name": seen.get("name", ""), "control_url": url,
+                            "voice_host": urlparse(url).hostname, "voice_port": None,   # from the hello ack
+                            "rank": (0 if fresh and seen.get("role") == "active" else 1 if fresh else 2,
+                                     0 if self.redirect_to and seen.get("name") == self.redirect_to else 1)})
+            return sorted(out, key=lambda s: s["rank"])
         servers = list(self.state.get("servers") or [])
         base = {"index": 0, "control_url": self._control_url(),
                 "voice_host": None if self.cfg.get("control_url") else (self.state.get("wireguard") or {}).get("voice_host"),
@@ -627,26 +650,33 @@ class EdgeAgent:
             cands = self._candidates()
             server = cands[attempt % len(cands)]
             url = server["control_url"].rstrip("/").replace("http", "ws", 1) + "/edge/ws"
+            self._ks_url = server["control_url"]
             redirected = self.redirect_to is not None
             try:
                 async with websockets.connect(url, open_timeout=4, ping_interval=5, ping_timeout=5,
                                               close_timeout=2) as ws:
                     self.ws = ws
-                    await ws.send(json.dumps({"type": Msg.HELLO, "device_id": self.device_id,
-                                              "device_secret": self.state.get("device_secret"),
-                                              "version": __version__, "vocoders": self.vocoders(),
-                                              "mode": self.mode, "redirected": redirected}))
+                    hello = {"type": Msg.HELLO, "device_id": self.device_id,
+                             "device_secret": self.state.get("device_secret"),
+                             "version": __version__, "vocoders": self.vocoders(),
+                             "mode": self.mode, "redirected": redirected}
+                    if self.ks.get("urls"):
+                        hello.update(unit=self.ks.get("unit"), lan_secret=self.ks.get("secret"))
+                    await ws.send(json.dumps(hello))
                     ack = json.loads(await asyncio.wait_for(ws.recv(), 10))
                     self.redirect_to = None
-                    if ack.get("type") == "redirect":     # cluster load balancing / draining
+                    if ack.get("type") == "redirect":     # cluster load balancing / draining, Keystone standby
                         self._learn_servers(ack.get("servers") or [])
-                        self.redirect_to = (ack.get("server") or {}).get("index")
+                        tgt = ack.get("server") or {}
+                        self.redirect_to = tgt.get("index") or tgt.get("name")
                         log.info("server %s sent this site to server %s", server.get("index"), self.redirect_to)
                         attempt = 0
                         continue
                     if ack.get("type") != Msg.HELLO_ACK:
                         raise ConnectionError(f"rejected: {ack}")
                     self.voice_key = ack["voice_key"]
+                    if self.ks.get("urls"):           # the site controller numbers its units
+                        self.site_id, self.device_id = int(ack.get("site_id") or 0), int(ack.get("device_id") or 0)
                     self._learn_servers(ack.get("servers") or [])
                     if ack.get("node"):
                         self.state.set(server_index=ack["node"])
@@ -721,4 +751,35 @@ class EdgeAgent:
             log.info("started from cached config (%d channels)", len(self.radios))
         from .localapi import serve
         await serve(self, self.cfg["local_api"]["host"], int(self.cfg["local_api"]["port"]))
-        await asyncio.gather(self.control_loop(), self.monitor_loop())
+        loops = [self.control_loop(), self.monitor_loop()]
+        if self.ks.get("urls"):
+            loops.append(self.keystone_witness_loop())
+        await asyncio.gather(*loops)
+
+    async def keystone_witness_loop(self) -> None:
+        """Tell both site controllers, every second, which of them this unit can reach and which one is
+        active: the unit is the tie-breaker when the controllers lose sight of each other."""
+        import httpx
+        async with httpx.AsyncClient(timeout=1.0) as http:
+            while True:
+                t = time.time()
+                sees = {s["name"]: round(t - s["at"], 1) for s in self.ks_seen.values() if s.get("name")}
+                roles = {s["name"]: s.get("role") for s in self.ks_seen.values()
+                         if s.get("name") and t - s["at"] < 3}
+                for url in self.ks["urls"]:
+                    try:
+                        r = await http.post(url.rstrip("/") + "/ha/witness", json={
+                            "unit": self.ks.get("unit"), "secret": self.ks.get("secret"), "sees": sees, "roles": roles})
+                        if r.status_code == 200:
+                            d = r.json()
+                            self.ks_seen[url] = {"name": d.get("name"), "role": d.get("role"), "at": time.time(),
+                                                 "voice_port": d.get("voice_port", 50010)}
+                    except Exception:
+                        pass
+                # following a standby controller: move to the active one
+                cur = next((s for u, s in self.ks_seen.items() if self.connected and self.ws is not None
+                            and self._ks_url == u), None)
+                if cur and cur.get("role") == "standby" and any(
+                        s.get("role") == "active" and time.time() - s["at"] < 3 for s in self.ks_seen.values()):
+                    await self.ws.close()
+                await asyncio.sleep(1.0)

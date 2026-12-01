@@ -75,6 +75,8 @@ class Site(DictMixin, Base):
     callsign: Mapped[str] = mapped_column(String(16), default="")  # station ID sent in CW by the edge
     latitude: Mapped[float] = mapped_column(Float, default=0.0)
     longitude: Mapped[float] = mapped_column(Float, default=0.0)
+    # a redundant pair of Keystone site controllers (two active edge devices; docs/keystone.md)
+    keystone_pair: Mapped[bool] = mapped_column(Boolean, default=False)
     # runtime
     status: Mapped[str] = mapped_column(String(16), default="offline")  # offline|online|site_trunking
     last_seen: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
@@ -154,6 +156,7 @@ class Channel(DictMixin, Base):
     ctcss_hz: Mapped[float] = mapped_column(Float, default=0.0)  # analog
     talkgroup_id: Mapped[int | None] = mapped_column(ForeignKey("talkgroups.id", ondelete="SET NULL"), nullable=True)
     role: Mapped[str] = mapped_column(String(16), default="voice")  # voice|control|data
+    unit: Mapped[str] = mapped_column(String(64), default="")      # Keystone sites: channel unit (Pi) running it
     # edge hardware mapping
     audio_device: Mapped[str] = mapped_column(String(64), default="default")
     ptt_gpio: Mapped[int] = mapped_column(Integer, default=17)

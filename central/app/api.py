@@ -291,12 +291,20 @@ def list_devices(db: Session = Depends(get_db)):
     return out
 
 
+def _retired_by(db, dev: EdgeDevice) -> list:
+    """Approving an edge retires the site's other active edge -- except at a Keystone site, which runs a
+    pair of site controllers (the two newest stay; older ones are retired)."""
+    others = db.query(EdgeDevice).filter(EdgeDevice.site_id == dev.site_id, EdgeDevice.id != dev.id,
+                                         EdgeDevice.status == "active").order_by(EdgeDevice.id.desc()).all()
+    site = db.get(Site, dev.site_id)
+    return others[1:] if site is not None and site.keystone_pair else others
+
+
 @router.post("/devices/{pk}/approve", dependencies=admin)
 async def approve_device(pk: int, db: Session = Depends(get_db)):
     d = _get_or_404(db, EdgeDevice, pk)
     replaced = []
-    for other in db.query(EdgeDevice).filter(EdgeDevice.site_id == d.site_id, EdgeDevice.id != d.id,
-                                             EdgeDevice.status == "active"):
+    for other in _retired_by(db, d):
         other.status = "revoked"  # one active edge per site: approving a replacement retires the old one
         state.wg.remove_peer(other.wg_public_key)
         replaced.append(other.id)
@@ -403,8 +411,7 @@ def _enroll(body: S.EnrollIn, db: Session):
     db.flush()
     tok.used_at, tok.used_by_device = now(), dev.id
     if dev.status == "active":
-        for other in db.query(EdgeDevice).filter(EdgeDevice.site_id == dev.site_id, EdgeDevice.id != dev.id,
-                                                 EdgeDevice.status == "active"):
+        for other in _retired_by(db, dev):
             other.status = "revoked"
             state.wg.remove_peer(other.wg_public_key)
         state.wg.add_peer(dev.wg_public_key, dev.wg_ip)

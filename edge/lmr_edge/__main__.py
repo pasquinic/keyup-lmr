@@ -19,8 +19,9 @@ def main() -> None:
     cfg = cfgmod.load(args.config)
     logging.basicConfig(level=cfg.get("log_level", "INFO"), format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
     state = State(cfg["state_dir"])
-    enroll(cfg, state)
-    write_wireguard(cfg, state)
+    if not (cfg.get("keystone") or {}).get("urls"):    # a Keystone channel unit never talks to the servers
+        enroll(cfg, state)
+        write_wireguard(cfg, state)
     if args.enroll_only:
         return
     asyncio.run(EdgeAgent(cfg, state).run())

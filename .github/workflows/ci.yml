@@ -34,6 +34,7 @@ jobs:
       - run: pip install -r central/requirements.txt -r edge/requirements.txt pyyaml
       - run: python3 tests/lab_features_e2e.py
       - run: python3 tests/lab_packet_e2e.py
+      - run: python3 tests/lab_keystone_e2e.py
 
   cluster:
     name: Cluster lab (3 servers, real PostgreSQL replication + failover)

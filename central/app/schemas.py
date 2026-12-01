@@ -23,6 +23,7 @@ class SiteIn(BaseModel):
     callsign: str = ""
     latitude: float = 0.0
     longitude: float = 0.0
+    keystone_pair: bool = False
 
 
 class TalkGroupIn(BaseModel):
@@ -58,6 +59,7 @@ class ChannelIn(BaseModel):
     ctcss_hz: float = 0.0
     talkgroup_id: Optional[int] = None
     role: Literal["voice", "control", "data"] = "voice"
+    unit: str = Field("", max_length=64)     # Keystone sites: the channel unit (Pi) that runs this channel
     audio_device: str = "default"
     ptt_gpio: int = 17
     cor_gpio: int = 27

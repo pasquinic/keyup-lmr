@@ -273,6 +273,7 @@ pages.sites = resourcePage({
     {name: "location", label: "Location"}, {name: "rfss_id", label: "RFSS ID", type: "number", default: 1},
     {name: "network_codec", label: "Network codec", type: "select", options: ["AUTO", "ULAW", "PCM16", "IMBE", "AMBE2"], default: "AUTO"},
     {name: "callsign", label: "Station callsign (CW ID, blank = off)"}, {name: "latitude", label: "Latitude", type: "number"}, {name: "longitude", label: "Longitude", type: "number"},
+    {name: "keystone_pair", label: "Keystone site (redundant pair of site controllers)", type: "bool", default: false},
     {name: "enabled", label: "Enabled", type: "bool", default: true}, {name: "notes", label: "Notes", type: "textarea", wide: true}],
 });
 
@@ -300,6 +301,7 @@ const CHANNEL_FIELDS = [
   {name: "name", label: "Name", required: true, group: "RF"}, {name: "mode", label: "System mode", type: "select", options: MODES, default: "P25P1", group: "RF"},
   {name: "rx_mhz", label: "RX MHz", type: "number", group: "RF"}, {name: "tx_mhz", label: "TX MHz", type: "number", group: "RF"},
   {name: "bandwidth_khz", label: "Bandwidth kHz", type: "number", default: 12.5, group: "RF"}, {name: "role", label: "Role", type: "select", options: ["voice", "control", "data"], default: "voice", group: "RF"},
+  {name: "unit", label: "Keystone unit (the Pi that runs this channel)", group: "RF"},
   {name: "talkgroup_id", label: "Bound talkgroup", type: "select", options: "talkgroups", nullable: true, numeric: true, group: "RF"},
   {name: "nac", label: "P25 NAC (hex)", default: "293", group: "Air interface"}, {name: "color_code", label: "DMR color code", type: "number", default: 1, group: "Air interface"},
   {name: "timeslot", label: "Timeslot (DMR/P25P2)", type: "number", default: 1, group: "Air interface"}, {name: "ran", label: "NXDN RAN", type: "number", default: 1, group: "Air interface"},
@@ -580,6 +582,9 @@ pages.network = async el => {
     ${kpi(n.affiliations.length, "Affiliations")}${kpi(n.checks.length, "Config issues")}</div>
   ${n.sites.map(s => `<div class="card" style="margin-top:16px"><h3>${pill(s.mode === "site_trunking" ? "site_trunking" : "online")} Site ${esc(s.site_id)} · ${esc(s.label)}</h3>
     <dl class="kv"><dt>Edge</dt><dd>${esc(s.remote_ip)} · heartbeat ${s.heartbeat_age_s}s ago · v${esc(s.telemetry.version || "?")}${s.telemetry.cpu_temp_c ? ` · ${s.telemetry.cpu_temp_c}°C` : ""}</dd>
+    ${s.telemetry.keystone ? `<dt>Keystone</dt><dd>${pill("controller " + s.telemetry.keystone.name + " active", "online")}
+      · peer ${esc(s.telemetry.keystone.peer?.name || "?")} ${s.telemetry.keystone.peer?.direct || s.telemetry.keystone.peer?.via_units ? pill(s.telemetry.keystone.peer?.role || "seen", "mode") : pill("down", "denied")}
+      · units ${esc((s.telemetry.keystone.units || []).join(", ") || "none")}</dd>` : ""}
     <dt>Voice path</dt><dd>${s.voice_bound ? "bound" : "not bound"} · network codec ${esc(s.codec)} · vocoders ${esc(s.vocoders.join("/"))}</dd></dl>
     <table style="margin-top:8px"><thead><tr><th>Port</th><th>Channel</th><th>Mode</th><th>TG</th><th>Link</th><th>Receiving</th><th>Transmitting</th></tr></thead><tbody>
     ${s.channels.map(c => `<tr><td>${esc(c.slot ?? "")}</td><td>${esc(c.name)}</td><td>${pill(c.mode || "", "mode")}</td><td>${esc(c.tg ?? "—")}</td>

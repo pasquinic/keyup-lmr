@@ -1,0 +1,32 @@
+# Keystone site controller -- /etc/keystone/keystone.yaml (docs/keystone.md)
+name: A                     # A on the primary router, B on the secondary
+priority: 100               # A 100, B 50
+preempt: true               # A takes the site back when it returns ...
+preempt_after_s: 30         # ... after being healthy this long
+peer_urls:                  # the other controller (direct link between the routers first, then via the LANs)
+  - http://10.255.0.2:8091
+  - http://10.10.2.2:8091
+
+server_url: https://lmr.example.com      # KeyUp server, for enrollment only
+enrollment_token: ""                     # Edge Devices -> token for this site (one per controller)
+state_dir: /var/lib/keystone
+wireguard:
+  enabled: true             # Linux server: tunnel in the container. MikroTik: false, run `--routeros-wg`
+  interface: ks0
+  config_dir: /etc/wireguard
+
+lan:
+  host: 0.0.0.0             # serves both site LANs
+  port: 8091
+  voice_port: 50010
+lan_secret: change-me       # the same on both controllers and every channel unit (openssl rand -hex 16)
+
+sbc:
+  max_network_calls: 0      # concurrent calls over the WAN (0 = no limit)
+  dscp_voice: 46            # EF
+  dscp_signalling: 24       # CS3
+  max_frames_per_s: 60
+
+site_trunking:
+  timeout_s: 6              # WAN down this long -> the controller runs the site
+log_level: INFO

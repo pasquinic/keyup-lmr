@@ -19,6 +19,9 @@ DEFAULTS = {
     "radio_backend": "gpio",                    # gpio | sim
     "wireguard": {"enabled": True, "interface": "lmr0", "config_dir": "/etc/wireguard"},
     "vocoder": {"dvsi_ports": [], "baud": 460800},
+    # Keystone site (docs/keystone.md): this Pi is a channel unit wired to both site controllers.
+    # urls: one per network interface, e.g. [http://10.10.1.1:8091, http://10.10.2.1:8091]
+    "keystone": {"urls": [], "unit": "", "secret": ""},
     "local_api": {"host": "127.0.0.1", "port": 8090},
     "site_trunking": {
         "timeout_s": None,              # None = use central's system setting (default 10)

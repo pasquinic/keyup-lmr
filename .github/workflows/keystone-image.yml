@@ -1,0 +1,34 @@
+name: Keystone · container images
+
+on:
+  push:
+    branches: [main]
+    paths: ["keystone/**", "lmrcommon/**", "edge/lmr_edge/**", ".github/workflows/keystone-image.yml"]
+  workflow_dispatch:
+
+jobs:
+  image:
+    name: Build (amd64, arm64, arm/v7)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build images (one tar per CPU, for RouterOS /container or docker load)
+        run: |
+          mkdir -p out
+          for p in amd64 arm64 arm/v7; do
+            n=$(echo $p | tr / -)
+            docker buildx build -f keystone/Dockerfile --platform linux/$p \
+              -t keyup-keystone:${{ github.run_number }} -o type=docker,dest=out/keystone-$n.tar .
+          done
+      - name: Smoke test (amd64)
+        run: |
+          docker load -i out/keystone-amd64.tar
+          docker run --rm --entrypoint python keyup-keystone:${{ github.run_number }} \
+            -c "import keystone.controller, keystone.api, keystone.__main__; print('keystone image ok')"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keystone-images-${{ github.run_number }}
+          path: out/*.tar
+          retention-days: 90

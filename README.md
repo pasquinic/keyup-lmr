@@ -91,6 +91,18 @@ All code in this repository is KeyUp's own. DVMProject's published documentation
   - **Witness:** a server that only votes, for two-site setups.
 - The server where a call starts records it and copies the file to the other servers.
 
+**Keystone — KeyUp Site Controller** (`docs/keystone.md`)
+- A redundant pair of site controllers (Docker on two routers: MikroTik RouterOS 7 or a Linux server).
+  Every channel unit (a Pi) is wired to both through two network ports.
+- **Redundant WAN link:** the active controller holds the site's single link to the KeyUp servers, over
+  its own WAN.
+- **Border control:** units are authenticated with the site secret, every message and frame is checked,
+  frame rates and concurrent WAN calls are capped, and traffic is DSCP-marked.
+- **Site trunking for the whole site:** if the WAN is lost, the controller routes calls across every
+  channel of every unit.
+- **Failover:** in about 4 s, with the units acting as tie-breaker so the pair never splits. The higher
+  priority controller takes the site back when it returns.
+
 **SIP interconnect** through Asterisk (ARI + external media): inbound by extension, outbound and permanent patches.
 
 ## System rules and network tools
@@ -184,6 +196,7 @@ python3 tests/lab_e2e.py                        # central + 2 simulated sites, f
 python3 tests/lab_rules_e2e.py                  # patches, site limits, parrot, affiliated-only, restricted, CW ID
 python3 tests/lab_features_e2e.py               # zones, PoC, recording + SIP/SIPREC/HTTPS shipping, dispatch console
 python3 tests/lab_packet_e2e.py                 # DFSI, IP Site Connect and Capacity Plus against simulators
+python3 tests/lab_keystone_e2e.py              # Keystone pair: failover, split link, site trunking across units
 sudo python3 tests/lab_cluster_e2e.py           # 3 servers with real PostgreSQL: simulcast, contention, failover
 ```
 
@@ -196,6 +209,7 @@ lmrcommon/        shared: voice frames, modes/codecs, G.711, DVSI driver + pool,
 central/app/      FastAPI server: models, API, call router, transcoder, zones, PoC, dispatch, recorder,
                   shipper, SIP UA, WireGuard, SIP gateway, web UI
 edge/lmr_edge/    Pi agent: enrollment, links, GPIO/ALSA and serial radios, packet channels, site trunking
+keystone/         Keystone site controller (redundant edge pair), Dockerfile for MikroTik / Linux
 console/          Windows dispatch console (C#/.NET 8), tunnel service, Inno Setup installer
 assets/brand/     KeyUp logo (SVG masters + PNG renders)
 mobile/           PoC app (Expo / React Native)
