@@ -11,8 +11,6 @@ import subprocess
 import time
 
 import httpx
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from . import __version__
 from .state import State
@@ -20,7 +18,42 @@ from .state import State
 log = logging.getLogger("enroll")
 
 
+def _x25519_base(k: bytes) -> bytes:
+    """RFC 7748 X25519(k, 9): the public key of private key k (for systems without `cryptography`)."""
+    p = 2 ** 255 - 19
+    a24 = 121665
+    s = bytearray(k)
+    s[0] &= 248
+    s[31] = (s[31] & 127) | 64
+    n = int.from_bytes(s, "little")
+    x1, x2, z2, x3, z3, swap = 9, 1, 0, 9, 1, 0
+    for t in reversed(range(255)):
+        bit = (n >> t) & 1
+        swap ^= bit
+        if swap:
+            x2, x3, z2, z3 = x3, x2, z3, z2
+        swap = bit
+        a, b = (x2 + z2) % p, (x2 - z2) % p
+        aa, bb = a * a % p, b * b % p
+        e = (aa - bb) % p
+        c, d = (x3 + z3) % p, (x3 - z3) % p
+        da, cb = d * a % p, c * b % p
+        x3, z3 = (da + cb) ** 2 % p, x1 * (da - cb) ** 2 % p
+        x2, z2 = aa * bb % p, e * (aa + a24 * e) % p
+    if swap:
+        x2, z2 = x3, z3
+    return (x2 * pow(z2, p - 2, p) % p).to_bytes(32, "little")
+
+
 def _keypair() -> tuple[str, str]:
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+    except ImportError:        # small images (Keystone on ARM routers) ship without it
+        priv = bytearray(os.urandom(32))
+        priv[0] &= 248
+        priv[31] = (priv[31] & 127) | 64
+        return base64.b64encode(bytes(priv)).decode(), base64.b64encode(_x25519_base(bytes(priv))).decode()
     k = X25519PrivateKey.generate()
     priv = k.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
     pub = k.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
